@@ -210,6 +210,16 @@ class ChromeCdpSession:
                 time.sleep(0.2)
         raise ChromeCdpError(str(last_error or '等待新片场页面超时'))
 
+    def is_alive(self) -> bool:
+        if self.port is None or (self.process and self.process.poll() is not None):
+            return False
+        try:
+            pages = _read_json(f'http://127.0.0.1:{self.port}/json/list')
+            return any(page.get('type') == 'page' for page in pages)
+        except (OSError, ValueError):
+            # 加载中暂时无响应时，不要关闭仍在运行的独立浏览器。
+            return self.process is not None and self.process.poll() is None
+
     def current_target(self) -> Dict[str, Any]:
         if self.port is None:
             raise ChromeCdpError('Chrome CDP 端口尚未就绪')

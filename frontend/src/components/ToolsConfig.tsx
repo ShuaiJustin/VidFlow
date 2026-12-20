@@ -6,8 +6,8 @@ import { Progress } from './ui/progress';
 import { toast } from 'sonner';
 import {
   AlertCircle,
-  CheckCircle2,
   Info,
+  CheckCircle2,
   Download,
   ExternalLink,
   Loader2,
@@ -40,6 +40,9 @@ interface ToolInfo {
   official_url: string;
   compatible?: boolean;
   incompatible_reason?: string | null;
+  can_restore?: boolean;
+  engine_version?: string;
+  updating?: boolean;
   bundled?: boolean;  // 是否为内置工具
 }
 
@@ -79,10 +82,14 @@ export function ToolsConfig({ active = true }: ToolsConfigProps) {
   const [tools, setTools] = useState<ToolInfo[]>([]);
   const [gpuInfo, setGpuInfo] = useState<GPUInfo | null>(null);
   const [loading, setLoading] = useState(active);
+  const [toolsError, setToolsError] = useState(false);
+  const [aiError, setAIError] = useState(false);
+  const [gpuError, setGPUError] = useState(false);
   const [installing, setInstalling] = useState<string | null>(null);
+  const [restoring, setRestoring] = useState(false);
 
   // 使用全局安装进度状态
-  const { installProgress } = useInstallProgress();
+  const { installProgress, clearToolProgress } = useInstallProgress();
 
   // AI 工具状态
   const [aiToolsStatus, setAiToolsStatus] = useState<{
@@ -122,30 +129,24 @@ export function ToolsConfig({ active = true }: ToolsConfigProps) {
   }, []);
 
   // 获取工具状态
-  const fetchToolsStatus = useCallback(async () => {
+  const fetchToolsStatus = useCallback(async (forceRefresh = false) => {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 10000);
 
     try {
       const apiUrl = getApiBaseUrl();
 
-      const response = await fetch(`${apiUrl}/api/v1/system/tools/status`, {
+      const response = await fetch(`${apiUrl}/api/v1/system/tools/status${forceRefresh ? '?force_refresh=true' : ''}`, {
         signal: controller.signal
       });
 
-      if (response.ok) {
-        const data = await response.json();
-        setTools(data);
-      } else {
-        console.error('获取工具状态失败:', response.status);
-      }
-    } catch (error) {
-      // 静默处理超时错误，避免控制台噪音
-      if (error instanceof Error && error.name === 'AbortError') {
-        console.warn('[ToolsConfig] 工具状态请求超时，将在下次轮询时重试');
-      } else {
-        console.error('[ToolsConfig] Failed to fetch tools status:', error);
-      }
+      if (!response.ok) throw new Error('tools status unavailable');
+      const data = await response.json();
+      if (!Array.isArray(data)) throw new Error('invalid tools status');
+      setTools(data);
+      setToolsError(false);
+    } catch {
+      setToolsError(true);
     } finally {
       clearTimeout(timeoutId);
     }
@@ -161,165 +162,94 @@ export function ToolsConfig({ active = true }: ToolsConfigProps) {
       const response = await fetch(`${apiUrl}/api/v1/system/gpu/status`, {
         signal: controller.signal
       });
-      if (response.ok) {
-        const data = await response.json();
-        setGpuInfo(data?.data ?? data);
-      } else {
-        console.error('[ToolsConfig] Failed to fetch GPU status:', response.status, response.statusText);
-      }
-    } catch (error) {
-      if (error instanceof Error && error.name === 'AbortError') {
-        console.debug('[ToolsConfig] GPU status request timed out');
-      } else {
-        console.error('[ToolsConfig] Failed to fetch GPU status:', error);
-      }
+      if (!response.ok) throw new Error('GPU status unavailable');
+      const data = await response.json();
+      setGpuInfo(data?.data ?? data);
+      setGPUError(false);
+    } catch {
+      setGPUError(true);
     } finally {
       clearTimeout(timeoutId);
     }
   }, []);
 
   // 获取 AI 工具状态
-  const fetchAIToolsStatus = useCallback(async () => {
+  const fetchAIToolsStatus = useCallback(async (forceRefresh = false) => {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 20000);
 
     try {
       const apiUrl = getApiBaseUrl();
 
-      const response = await fetch(`${apiUrl}/api/v1/system/tools/ai/status`, {
+      const response = await fetch(`${apiUrl}/api/v1/system/tools/ai/status${forceRefresh ? '?force_refresh=true' : ''}`, {
         signal: controller.signal
       });
 
-      if (response.ok) {
-        const data = await response.json();
-        setAiToolsStatus(data);
-      }
-    } catch (error) {
-      // 静默处理超时错误，避免控制台噪音和影响其他状态
-      if (error instanceof Error && error.name === 'AbortError') {
-        console.debug('[ToolsConfig] AI tools status request timed out');
-      } else {
-        console.error('[ToolsConfig] Failed to fetch AI tools status:', error);
-      }
+      if (!response.ok) throw new Error('AI status unavailable');
+      const data = await response.json();
+      if (typeof data?.installed !== 'boolean') throw new Error('invalid AI status');
+      setAiToolsStatus(data);
+      setAIError(false);
+    } catch {
+      setAIError(true);
     } finally {
       clearTimeout(timeoutId);
     }
   }, []);
 
-  // 监听安装进度变化
+  const refreshAll = useCallback(async (forceRefresh = false) => {
+    if (!active) return;
+    setLoading(true);
+    try {
+      await Promise.all([fetchToolsStatus(forceRefresh), fetchGPUStatus(), fetchAIToolsStatus(forceRefresh)]);
+    } finally {
+      setLoading(false);
+    }
+  }, [active, fetchAIToolsStatus, fetchGPUStatus, fetchToolsStatus]);
+
   useEffect(() => {
-    // 同步状态到 ref，供定时器使用
-    installingAIRef.current = installingAI;
-    uninstallingAIRef.current = uninstallingAI;
-
-    const clearUninstallTimeout = () => {
-      if (uninstallTimeoutRef.current) {
-        clearTimeout(uninstallTimeoutRef.current);
-        uninstallTimeoutRef.current = null;
-      }
-    };
-
-    // 检查 AI 工具安装完成
-    const aiProgress = installProgress['ai-tools'];
-    // 修复：即使 installingAI 为 false，也要检测安装完成状态
-    // 这样即使用户刷新页面，也能正确显示安装完成状态
-    if (aiProgress && aiProgress.progress === 100) {
-      // 如果正在安装中，执行完成逻辑
-      if (installingAI) {
-        setTimeout(() => {
-          fetchAIToolsStatus();
-          fetchToolsStatus();
-          fetchGPUStatus();
-          setInstallingAI(false);
-
-          const message = aiProgress.message || 'AI 工具安装完成';
-          if (message.includes('失败') || message.includes('错误') || message.toLowerCase().includes('error')) {
-            toast.error('AI 工具安装失败', { description: message });
-          } else {
-            toast.success(message);
-          }
-        }, 1000);
-      } else {
-        // 即使 installingAI 为 false，也刷新状态（用户可能刷新了页面）
-        // 使用防抖避免重复刷新
-        const lastRefreshKey = 'ai-install-complete-refresh';
-        const lastRefresh = sessionStorage.getItem(lastRefreshKey);
-        const now = Date.now();
-        if (!lastRefresh || now - parseInt(lastRefresh) > 5000) {
-          sessionStorage.setItem(lastRefreshKey, now.toString());
-          fetchAIToolsStatus();
-          fetchToolsStatus();
-          fetchGPUStatus();
-        }
-      }
-    }
-
-    // 检查 AI 工具卸载完成
-    const aiUninstallProgress = installProgress['ai-tools-uninstall'];
-    // 修复：即使 uninstallingAI 为 false，也要检测卸载完成状态
-    if (aiUninstallProgress && aiUninstallProgress.progress === 100) {
-      if (uninstallingAI) {
-        clearUninstallTimeout();
-        setTimeout(async () => {
-          // 等待后端完成收尾工作后再刷新状态（增加到5秒）
-          await new Promise(resolve => setTimeout(resolve, 5000));
-
-          // 重试机制：最多尝试3次，每次间隔2秒
-          let retries = 3;
-          while (retries > 0) {
-            await fetchAIToolsStatus();
-            await fetchToolsStatus();
-
-            // 等待状态更新
-            await new Promise(resolve => setTimeout(resolve, 500));
-
-            // 检查是否真的卸载了（通过检查 aiToolsStatus）
-            // 如果还显示已安装，继续重试
-            retries--;
-            if (retries > 0) {
-              await new Promise(resolve => setTimeout(resolve, 2000));
-            }
-          }
-
-          setUninstallingAI(false);
-
-          const message = aiUninstallProgress.message || 'AI 工具卸载完成';
-          if (message.includes('失败') || message.includes('错误') || message.toLowerCase().includes('error')) {
-            toast.error('AI 工具卸载失败', { description: message });
-          } else {
-            toast.success(message);
-          }
-        }, 1200);
-      } else {
-        // 即使 uninstallingAI 为 false，也刷新状态
-        const lastRefreshKey = 'ai-uninstall-complete-refresh';
-        const lastRefresh = sessionStorage.getItem(lastRefreshKey);
-        const now = Date.now();
-        if (!lastRefresh || now - parseInt(lastRefresh) > 5000) {
-          sessionStorage.setItem(lastRefreshKey, now.toString());
-          fetchAIToolsStatus();
-          fetchToolsStatus();
-        }
-      }
-    }
-
-    // 检查其他工具安装完成
-    if (installing && installProgress[installing]) {
-      const progress = installProgress[installing];
-      if (progress.progress === 100) {
-        setTimeout(() => {
-          fetchToolsStatus();
-          setInstalling(null);
-        }, 1000);
-      }
-    }
+    if (!active) return;
+    void refreshAll();
+    const refreshVisible = () => { if (!document.hidden) void refreshAll(); };
+    const timer = setInterval(refreshVisible, 30000);
+    document.addEventListener('visibilitychange', refreshVisible);
     return () => {
-      clearUninstallTimeout();
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', refreshVisible);
     };
-  }, [installProgress, installing, installingAI, uninstallingAI, fetchAIToolsStatus, fetchGPUStatus, fetchToolsStatus]);
+  }, [active, refreshAll]);
+
+  // 后台任务的最终结果由服务端事件决定。不能根据错误文字猜测成功与否。
+  const completed = useRef(new Set<string>());
+  useEffect(() => {
+    for (const id of ['ai-tools', 'ai-tools-uninstall', 'playwright']) {
+      const result = installProgress[id];
+      if (!result || result.installing) {
+        completed.current.delete(id);
+        continue;
+      }
+      if (completed.current.has(id)) continue;
+      completed.current.add(id);
+      if (id === 'ai-tools') setInstallingAI(false);
+      if (id === 'ai-tools-uninstall') setUninstallingAI(false);
+      if (id === 'playwright') setInstalling(current => current === id ? null : current);
+      if (!result.replayed || installingAI || uninstallingAI || installing === id) {
+        if (result.failed) toast.error(result.message || '工具操作失败');
+        else toast.success(result.message || '工具操作完成');
+      }
+      void refreshAll();
+    }
+  }, [installProgress, refreshAll, installingAI, uninstallingAI, installing]);
+
+  useEffect(() => {
+    if (!uninstallingAI) return;
+    const timer = setTimeout(() => toast.warning('卸载时间较长，请刷新状态查看进度'), 120000);
+    return () => clearTimeout(timer);
+  }, [uninstallingAI]);
 
   // 安装工具
   const handleInstall = async (toolId: string, toolName: string) => {
+    clearToolProgress(toolId);
     setInstalling(toolId);
     try {
       const apiUrl = getApiBaseUrl();
@@ -329,34 +259,27 @@ export function ToolsConfig({ active = true }: ToolsConfigProps) {
         { method: 'POST' }
       );
 
-      if (response.ok) {
-        const data = await response.json();
-
-        if (data && Object.prototype.hasOwnProperty.call(data, 'updated') && data.updated === false) {
-          toast.success(data.message || `${toolName} 已是最新版本`);
-          setInstalling(null);
-          await fetchToolsStatus();
-          return;
-        }
-      } else {
-        const error = await response.json();
-        toast.error(`${toolName} 安装失败`, {
-          description: error.detail || '请检查网络连接'
-        });
-        setInstalling(null);
-      }
+      const data = await response.json();
+      if (!response.ok || data?.success !== true) throw new Error(data?.detail || data?.message || '安装失败');
+      if (data.status === 'started') return;
+      toast.success(data.message || `${toolName} 已就绪`);
+      await fetchToolsStatus();
     } catch (error) {
-      console.error('Install failed:', error);
-      toast.error('安装失败', {
+      clearToolProgress(toolId);
+      toast.error(`${toolName} 安装失败`, {
         description: error instanceof Error ? error.message : '未知错误'
       });
-      setInstalling(null);
     }
+    setInstalling(null);
   };
 
   // 打开官网
   const handleOpenUrl = (url: string) => {
-    window.open(url, '_blank');
+    if (window.electron?.openExternal) {
+      void window.electron.openExternal(url).catch(() => toast.error('无法打开官网'));
+    } else {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
   };
 
   // 恢复 yt-dlp 到内置版本
@@ -366,6 +289,7 @@ export function ToolsConfig({ active = true }: ToolsConfigProps) {
       return;
     }
 
+    setRestoring(true);
     try {
       const apiUrl = getApiBaseUrl();
       const response = await fetch(
@@ -388,136 +312,14 @@ export function ToolsConfig({ active = true }: ToolsConfigProps) {
       toast.error('恢复失败', {
         description: error instanceof Error ? error.message : '未知错误'
       });
+    } finally {
+      setRestoring(false);
     }
   };
 
-  const isMountedRef = useRef(true);
-  const uninstallTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const installingAIRef = useRef(false);
-  const uninstallingAIRef = useRef(false);
-
-  // 失败重试计数器和限流机制
-  const failureCountRef = useRef(0);
-  const lastToastTimeRef = useRef(0);
-  const MAX_FAILURES = 3; // 最多连续失败3次后降低频率
-
-  const refreshAll = useCallback(async () => {
-    if (!active || !isMountedRef.current) return;
-    setLoading(true);
-    let coreTimeoutId: ReturnType<typeof setTimeout> | null = null;
-
-    try {
-      const coreTimeoutPromise = new Promise((_, reject) => {
-        coreTimeoutId = setTimeout(() => reject(new Error('Core request timeout')), 10000);
-      });
-
-      await Promise.race([
-        Promise.all([
-          fetchToolsStatus().catch(err => {
-            console.error('[ToolsConfig] Failed to fetch tools status:', err);
-          }),
-          fetchGPUStatus().catch(err => {
-            console.error('[ToolsConfig] Failed to fetch GPU status:', err);
-          })
-        ]),
-        coreTimeoutPromise
-      ]);
-
-      failureCountRef.current = 0;
-
-      void fetchAIToolsStatus().catch(err => {
-        console.debug('[ToolsConfig] AI tools status refresh skipped:', err);
-      });
-    } catch (error) {
-      failureCountRef.current += 1;
-
-      const shouldShowToast = Date.now() - lastToastTimeRef.current > 30000;
-
-      if (failureCountRef.current <= MAX_FAILURES) {
-        console.warn(`[ToolsConfig] 核心工具状态请求失败 (${failureCountRef.current}/${MAX_FAILURES})，将在下次轮询时重试`);
-      }
-
-      if (error instanceof Error && error.message === 'Core request timeout') {
-        if (shouldShowToast && failureCountRef.current === 1) {
-          toast.info('工具基础状态加载中，请稍候...', {
-            duration: 3000
-          });
-          lastToastTimeRef.current = Date.now();
-        }
-      } else if (failureCountRef.current === MAX_FAILURES && shouldShowToast) {
-        console.error('[ToolsConfig] Failed to refresh:', error);
-        toast.error('核心工具状态加载失败', {
-          description: '请检查后端服务是否正常运行'
-        });
-        lastToastTimeRef.current = Date.now();
-      }
-    } finally {
-      if (coreTimeoutId) {
-        clearTimeout(coreTimeoutId);
-      }
-      if (isMountedRef.current) {
-        setLoading(false);
-      }
-    }
-  }, [active, fetchAIToolsStatus, fetchGPUStatus, fetchToolsStatus]);
-
-  useEffect(() => {
-    isMountedRef.current = true;
-
-    return () => {
-      isMountedRef.current = false;
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!active) {
-      return;
-    }
-
-    void refreshAll();
-
-    const onVisibilityChange = () => {
-      if (!document.hidden && !installingAIRef.current && !uninstallingAIRef.current) {
-        if (failureCountRef.current >= MAX_FAILURES) {
-          setTimeout(() => {
-            void refreshAll();
-          }, 3000);
-        } else {
-          void refreshAll();
-        }
-      }
-    };
-
-    const getPollingInterval = () => {
-      if (failureCountRef.current === 0) return 30000;
-      if (failureCountRef.current < MAX_FAILURES) return 45000;
-      return 60000;
-    };
-
-    let pollingTimer: ReturnType<typeof setTimeout> | null = null;
-    const schedulePoll = () => {
-      const interval = getPollingInterval();
-      pollingTimer = setTimeout(() => {
-        if (!document.hidden && !installingAIRef.current && !uninstallingAIRef.current) {
-          void refreshAll();
-        }
-        schedulePoll();
-      }, interval);
-    };
-
-    schedulePoll();
-    document.addEventListener('visibilitychange', onVisibilityChange);
-
-    return () => {
-      if (pollingTimer) {
-        clearTimeout(pollingTimer);
-      }
-      document.removeEventListener('visibilitychange', onVisibilityChange);
-    };
-  }, [active, refreshAll]);
-
   // 安装 AI 工具
   const handleInstallAI = async () => {
+    clearToolProgress('ai-tools');
     setInstallingAI(true);
     try {
       const apiUrl = getApiBaseUrl();
@@ -526,14 +328,14 @@ export function ToolsConfig({ active = true }: ToolsConfigProps) {
         { method: 'POST' }
       );
 
-      if (response.ok) {
-        await response.json(); // 获取响应但不需要使用
+      const data = await response.json();
+      if (response.ok && data?.success === true) {
         toast.info('AI 工具安装已启动', {
           description: '安装将在后台进行，请耐心等待（约5-10分钟）'
         });
         // 不立即设置 setInstallingAI(false)，等待 WebSocket 进度更新
       } else {
-        const error = await response.json();
+        const error = data;
         setInstallingAI(false);
         toast.error('AI 工具安装失败', {
           description: error.detail || '请检查网络连接和 Python 版本'
@@ -555,19 +357,8 @@ export function ToolsConfig({ active = true }: ToolsConfigProps) {
 
   const confirmUninstallAI = async () => {
     setShowUninstallConfirm(false);
+    clearToolProgress('ai-tools-uninstall');
     setUninstallingAI(true);
-    if (uninstallTimeoutRef.current) {
-      clearTimeout(uninstallTimeoutRef.current);
-    }
-    uninstallTimeoutRef.current = setTimeout(() => {
-      if (!isMountedRef.current) return;
-      if (uninstallingAI) {
-        toast.warning('卸载时间较长', {
-          description: '卸载仍在进行中，请继续等待。如果超过 5 分钟无响应，请刷新页面重试。',
-          duration: 15000
-        });
-      }
-    }, 120000);
     toast.info('正在卸载 AI 工具...', {
       description: '这可能需要 10-30 秒，请耐心等待',
       duration: 30000
@@ -579,29 +370,22 @@ export function ToolsConfig({ active = true }: ToolsConfigProps) {
         { method: 'POST' }
       );
 
-      if (response.ok) {
+      const result = await response.json();
+      if (response.ok && result?.success === true) {
         toast.info('卸载已开始', {
           description: '请稍等，进度将实时更新'
         });
       } else {
-        const error = await response.json();
+        const error = result;
         toast.error('卸载失败', {
           description: error.detail
         });
         setUninstallingAI(false);
-        if (uninstallTimeoutRef.current) {
-          clearTimeout(uninstallTimeoutRef.current);
-          uninstallTimeoutRef.current = null;
-        }
       }
     } catch (error) {
       console.error('Uninstall AI tools failed:', error);
       toast.error('卸载失败');
       setUninstallingAI(false);
-      if (uninstallTimeoutRef.current) {
-        clearTimeout(uninstallTimeoutRef.current);
-        uninstallTimeoutRef.current = null;
-      }
     }
   };
 
@@ -609,7 +393,7 @@ export function ToolsConfig({ active = true }: ToolsConfigProps) {
   const externalTools = tools.filter(t => t.id === 'ffmpeg' || t.id === 'ytdlp' || t.id === 'playwright');
 
   // Loading 状态
-  if (loading) {
+  if (loading && !tools.length && !toolsError && !aiToolsStatus) {
     return (
       <div className="flex items-center justify-center p-8">
         <Loader2 className="w-8 h-8 animate-spin text-primary" />
@@ -632,7 +416,7 @@ export function ToolsConfig({ active = true }: ToolsConfigProps) {
             variant="outline"
             size="sm"
             onClick={() => {
-              void refreshAll();
+              void refreshAll(true);
             }}
             disabled={loading}
           >
@@ -642,25 +426,28 @@ export function ToolsConfig({ active = true }: ToolsConfigProps) {
         </div>
       </div>
 
+      {toolsError && <p role="alert" className="text-sm text-destructive">外部工具状态读取失败，请刷新状态重试。</p>}
+      {gpuError && <p role="alert" className="text-sm text-destructive">GPU 状态读取失败，请刷新状态重试。</p>}
       {/* AI 功能 */}
       <div className="space-y-4">
         <h3 className="text-lg font-semibold">AI 功能</h3>
 
         {/* AI 工具卡片（新的独立组件） */}
-        <AIToolsCard
+        {aiError ? <p role="alert" className="text-sm text-destructive">AI 工具状态读取失败，请刷新状态重试。</p>
+          : !aiToolsStatus ? <p>正在检测 AI 工具…</p> : <AIToolsCard
           status={aiToolsStatus}
           version={aiVersion}
-          installing={installingAI}
-          uninstalling={uninstallingAI}
+          installing={installingAI || !!installProgress['ai-tools']?.installing}
+          uninstalling={uninstallingAI || !!installProgress['ai-tools-uninstall']?.installing}
           progress={installProgress['ai-tools']}
           uninstallProgress={installProgress['ai-tools-uninstall']}
           onVersionChange={handleAIVersionChange}
           onInstall={handleInstallAI}
           onUninstall={handleUninstallAI}
-        />
+        />}
 
         {/* GPU 加速状态 */}
-        {gpuInfo && aiToolsStatus?.installed && (
+        {!gpuError && !aiError && gpuInfo && aiToolsStatus?.installed && (
           <GPUStatusCard gpuInfo={gpuInfo} onRefresh={fetchGPUStatus} />
         )}
       </div>
@@ -668,11 +455,12 @@ export function ToolsConfig({ active = true }: ToolsConfigProps) {
       {/* 外部工具 */}
       <div className="space-y-4">
         <h3 className="text-lg font-semibold">外部工具</h3>
-        {externalTools.map((tool) => (
+        {!toolsError && externalTools.map((tool) => (
           <ToolCard
             key={tool.id}
             tool={tool}
-            installing={installing === tool.id}
+            installing={installing === tool.id || !!tool.updating || !!installProgress[tool.id]?.installing}
+            busy={!!installing || restoring}
             progress={installProgress[tool.id]}
             onInstall={() => handleInstall(tool.id, tool.name)}
             onReset={() => handleReset(tool.id)}
@@ -717,6 +505,7 @@ export function ToolsConfig({ active = true }: ToolsConfigProps) {
 function ToolCard({
   tool,
   installing,
+  busy,
   progress,
   onInstall,
   onReset,
@@ -724,6 +513,7 @@ function ToolCard({
 }: {
   tool: ToolInfo;
   installing: boolean;
+  busy: boolean;
   progress?: { progress: number; message: string };
   onInstall: () => void;
   onReset?: () => void;
@@ -814,43 +604,13 @@ function ToolCard({
           </div>
         )}
 
-        {/* 提示信息 */}
-        {tool.bundled ? (
-          <Alert className="border-blue-200 bg-blue-50/50">
-            <CheckCircle2 className="h-4 w-4 text-blue-600" />
-            <AlertDescription className="text-blue-900">
-              <span className="font-medium">应用内置工具</span>
-              <br />
-              {tool.id === 'ytdlp' ? (
-                <>
-                  {tool.name} 已预装在应用中。由于视频网站频繁更新，建议定期检查更新以获得最佳兼容性。
-                </>
-              ) : (
-                <>
-                  {tool.name} 已预装在应用中，无需手动安装，开箱即用。
-                </>
-              )}
-            </AlertDescription>
-          </Alert>
-        ) : (
-          <Alert>
-            <Info className="h-4 w-4" />
-            <AlertDescription>
-              {tool.required ? (
-                <>
-                  <span className="font-medium">必需组件</span>
-                  <br />
-                  {tool.name} 用于{tool.description === '视频处理工具' ? '视频下载、格式转换等核心功能' : '解析和下载各大视频网站的视频'}。
-                </>
-              ) : (
-                <>
-                  <span className="font-medium">可选组件</span>
-                  <br />
-                  {tool.name} 用于 AI 字幕生成功能。需要兼容 CUDA 支持（推荐），不影响大部分核心功能。
-                </>
-              )}
-            </AlertDescription>
-          </Alert>
+        {tool.id === 'ytdlp' && (
+          <p className="text-sm text-muted-foreground">
+            下载引擎版本 {tool.engine_version || '未知'}，检查更新仅更新命令行工具。
+          </p>
+        )}
+        {tool.id === 'playwright' && (
+          <p className="text-sm text-muted-foreground">用于浏览器自动化与部分平台的视频解析。</p>
         )}
 
         {/* 不兼容警告 */}
@@ -888,7 +648,7 @@ function ToolCard({
           {tool.id === 'ffmpeg' && tool.installed && !tool.bundled && (
             <Button
               onClick={onInstall}
-              disabled={installing}
+              disabled={busy || installing}
               variant="outline"
               className="flex-1"
             >
@@ -911,7 +671,7 @@ function ToolCard({
             <>
               <Button
                 onClick={onInstall}
-                disabled={installing}
+                disabled={busy || installing}
                 variant="outline"
                 className="flex-1"
               >
@@ -927,10 +687,10 @@ function ToolCard({
                   </>
                 )}
               </Button>
-              {tool.bundled && (
+              {tool.can_restore && (
                 <Button
                   onClick={onReset}
-                  disabled={installing}
+                  disabled={busy || installing}
                   variant="ghost"
                   size="sm"
                   className="text-muted-foreground hover:text-foreground"
@@ -945,7 +705,7 @@ function ToolCard({
           {!tool.bundled && !tool.installed && showInstallButton && (
             <Button
               onClick={onInstall}
-              disabled={installing}
+              disabled={busy || installing}
               className="flex-1"
             >
               {installing ? (
@@ -967,7 +727,7 @@ function ToolCard({
             <Button
               variant="outline"
               onClick={onOpenUrl}
-              disabled={installing}
+              disabled={busy || installing}
             >
               查看说明
             </Button>
@@ -980,7 +740,7 @@ function ToolCard({
 
 // GPU 加速状态卡片
 function GPUStatusCard({ gpuInfo, onRefresh }: { gpuInfo: GPUInfo; onRefresh: () => void }) {
-  const { installProgress } = useInstallProgress();
+  const { installProgress, clearToolProgress } = useInstallProgress();
   const gpuProgress = installProgress['gpu'];
 
   const [showInstallConfirm, setShowInstallConfirm] = useState(false);
@@ -1009,7 +769,8 @@ function GPUStatusCard({ gpuInfo, onRefresh }: { gpuInfo: GPUInfo; onRefresh: ()
     setStartingInstall(false);
 
     const message = gpuProgress.message || 'GPU 加速包安装完成';
-    if (message.includes('失败') || message.includes('错误') || message.toLowerCase().includes('error')) {
+    if (gpuProgress.replayed && !startingInstall) return;
+    if (gpuProgress.failed) {
       toast.error('GPU 加速包安装失败', { description: message });
     } else {
       toast.success(message);
@@ -1018,9 +779,11 @@ function GPUStatusCard({ gpuInfo, onRefresh }: { gpuInfo: GPUInfo; onRefresh: ()
     setTimeout(() => {
       onRefresh();
     }, 1500);
-  }, [gpuProgress, onRefresh]);
+  }, [gpuProgress, onRefresh, startingInstall]);
 
   const startInstall = async () => {
+    clearToolProgress('gpu');
+    handledCompletionRef.current = false;
     setShowInstallConfirm(false);
     setStartingInstall(true);
 

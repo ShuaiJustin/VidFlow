@@ -66,7 +66,14 @@ async def check_updates(
         # 这里暂时硬编码，实际应该从版本管理系统获取
         latest_version = "1.0.1"  # 示例
 
-        has_update = current_version != latest_version
+        # 只有更高的版本才算更新，避免把新版本客户端“更新”回旧版本
+        def _version_key(value: str):
+            parts = []
+            for piece in str(value).split('-')[0].split('.')[:3]:
+                parts.append(int(piece) if piece.isdigit() else 0)
+            return tuple(parts + [0] * (3 - len(parts)))
+
+        has_update = _version_key(latest_version) > _version_key(current_version)
 
         if not has_update:
             return UpdateCheckResponse(

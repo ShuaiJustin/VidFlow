@@ -9,6 +9,18 @@ from httpx import AsyncClient
 class TestToolsInstallAPI:
     """工具安装 API 测试"""
 
+    @pytest.fixture(autouse=True)
+    def _no_real_install(self):
+        """只验证端点存在，不在测试环境里真的下载 FFmpeg 或 pip 安装 Whisper"""
+        mock_mgr = MagicMock()
+        for name in (
+            'download_ffmpeg', 'setup_ffmpeg', 'download_ytdlp', 'setup_ytdlp',
+            'install_faster_whisper', 'setup_all_tools',
+        ):
+            setattr(mock_mgr, name, AsyncMock(return_value=None))
+        with patch('src.core.tool_manager.get_tool_manager', return_value=mock_mgr),              patch('src.api.system._get_github_version', AsyncMock(return_value=None)):
+            yield
+
     @pytest.mark.asyncio
     async def test_install_ffmpeg_endpoint_exists(self, client: AsyncClient):
         """测试 FFmpeg 安装端点存在"""

@@ -14,6 +14,7 @@ import json
 import time
 from pathlib import Path
 from typing import Optional, Tuple, Callable, Awaitable
+from .config_manager import DATA_DIR
 from .http_client import create_http_session
 
 logger = logging.getLogger(__name__)
@@ -53,7 +54,6 @@ PROJECT_ROOT = get_project_root()
 TOOLS_DIR = BASE_DIR / "tools"
 BIN_DIR = TOOLS_DIR / "bin"
 MODELS_DIR = TOOLS_DIR / "models"
-DATA_DIR = BASE_DIR / "data"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 TOOLS_META_PATH = DATA_DIR / "tools_meta.json"
 AI_PACKAGES_POINTER_PATH = DATA_DIR / "ai_packages_active.json"
@@ -1210,24 +1210,17 @@ class ToolManager:
                     except Exception as e:
                         logger.warning(f"[yt-dlp] Failed to remove old Mac file: {e}")
 
-            # 删除旧的 yt-dlp 文件
-            if target_path.exists():
-                await self._safe_remove_file(target_path, max_retries=3, retry_delay=0.5)
-
-            # 通用下载 - 直接保存为目标文件名
-            await self._download_with_progress(url, target_path, "ytdlp", progress_max=100)
-
-            # 验证文件是否成功下载
-            if not target_path.exists():
-                raise RuntimeError(f"yt-dlp download failed: file not found at {target_path}")
-
-            file_size = target_path.stat().st_size
-            logger.info(f"[yt-dlp] Downloaded successfully: {target_path} ({file_size} bytes)")
-
-            # 设置可执行权限（非 Windows 平台）
-            if self.system != "Windows":
-                os.chmod(target_path, 0o755)
-                logger.info(f"[yt-dlp] Set executable permission for {target_path}")
+            # 下载中断时保留当前可用版本，整个文件就绪后再原子替换。
+            import tempfile
+            with tempfile.TemporaryDirectory(dir=BIN_DIR) as staging:
+                candidate = Path(staging) / exe_name
+                await self._download_with_progress(url, candidate, "ytdlp", progress_max=99)
+                if not candidate.is_file() or not candidate.stat().st_size:
+                    raise RuntimeError("yt-dlp download failed: empty file")
+                if self.system != "Windows":
+                    candidate.chmod(0o755)
+                candidate.replace(target_path)
+                self.ytdlp_path = target_path
 
             await self._notify_progress("ytdlp", 100, "安装完成")
 
@@ -1278,40 +1271,13 @@ class ToolManager:
 
     def _resolve_ytdlp_path(self) -> Optional[Path]:
         """获取 yt-dlp 路径"""
-        # 如果已经设置，直接返回
-        if self.ytdlp_path:
-            logger.debug(f"[yt-dlp] Using cached path: {self.ytdlp_path}")
-            return self.ytdlp_path
-
-        # 否则尝试查找（同步版本，用于快速检测）
+        # 与 setup_ytdlp 保持一致，更新或恢复后不复用旧路径。
         exe_name = "yt-dlp.exe" if self.system == "Windows" else "yt-dlp"
-        logger.debug(f"[yt-dlp] Searching for {exe_name}...")
-
-        # Mac 特殊处理：如果存在旧的 yt-dlp_macos 文件，删除它
-        if self.system == "Darwin":
-            old_mac_file = BIN_DIR / "yt-dlp_macos"
-            if old_mac_file.exists():
-                try:
-                    old_mac_file.unlink()
-                    logger.info(f"[yt-dlp] Removed old Mac file: {old_mac_file}")
-                except Exception as e:
-                    logger.warning(f"[yt-dlp] Failed to remove old Mac file: {e}")
-
-        # 1. 检查打包的内置版本
-        bundled_path = BUNDLED_BIN_DIR / exe_name
-        logger.debug(f"[yt-dlp] Checking bundled: {bundled_path} (exists: {bundled_path.exists()})")
-        if bundled_path.exists():
-            self.ytdlp_path = bundled_path
-            logger.debug(f"[yt-dlp] Found bundled version: {bundled_path}")
-            return bundled_path
-
-        # 2. 检查已下载的版本
-        builtin_path = BIN_DIR / exe_name
-        logger.debug(f"[yt-dlp] Checking downloaded: {builtin_path} (exists: {builtin_path.exists()})")
-        if builtin_path.exists():
-            self.ytdlp_path = builtin_path
-            logger.debug(f"[yt-dlp] Found downloaded version: {builtin_path}")
-            return builtin_path
+        for candidate in (BIN_DIR / exe_name, BUNDLED_BIN_DIR / exe_name):
+            if candidate.is_file():
+                self.ytdlp_path = candidate
+                return candidate
+        self.ytdlp_path = None
 
         # 3. 检查系统安装
         system_path = shutil.which("yt-dlp")
@@ -1645,7 +1611,6 @@ else:
 
                 # 心跳任务：每 10 秒发送一次进度更新，检测进度停滞
                 async def heartbeat():
-                    nonlocal current_progress, last_progress_time
                     heartbeat_count = 0
                     start_time = asyncio.get_event_loop().time()
                     last_output_time = last_progress_time
@@ -1832,7 +1797,6 @@ else:
 
                 # 心跳任务：每 10 秒发送一次进度更新
                 async def whisper_heartbeat():
-                    nonlocal current_progress, last_whisper_progress_time
                     while process.returncode is None:
                         await asyncio.sleep(10)
                         current_time = asyncio.get_event_loop().time()

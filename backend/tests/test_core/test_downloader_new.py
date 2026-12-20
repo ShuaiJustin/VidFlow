@@ -85,33 +85,6 @@ class TestDouyinDownloader:
         resolved = await downloader._resolve_short_url(short_url)
         assert resolved == expected_url
 
-    def test_parse_formats(self, downloader):
-        """测试格式解析"""
-        formats = [
-            {
-                'format_id': '720p',
-                'ext': 'mp4',
-                'format_note': 'HD',
-                'filesize': 1024000,
-                'width': 1280,
-                'height': 720,
-                'fps': 30
-            },
-            {
-                'format_id': '1080p',
-                'ext': 'mp4',
-                'filesize': None,
-                'height': 1080
-            }
-        ]
-
-        parsed = downloader._parse_formats(formats)
-
-        assert len(parsed) == 2
-        assert parsed[0]['format_id'] == '720p'
-        assert parsed[0]['height'] == 720
-        assert parsed[1]['format_id'] == '1080p'
-
     def test_get_format_selector(self, downloader):
         """测试格式选择器"""
         # 最佳质量
@@ -282,7 +255,9 @@ class TestDownloaderFactory:
 
         for url in urls:
             downloader = DownloaderFactory.get_downloader(url)
-            assert downloader.__class__.__name__ == 'GenericDownloader'
+            # Vimeo 有专用下载器，其余走通用下载器
+            expected = 'VimeoDownloader' if 'vimeo.com' in url else 'GenericDownloader'
+            assert downloader.__class__.__name__ == expected
 
     def test_detect_platform(self):
         """测试平台检测"""
@@ -319,7 +294,7 @@ class TestBaseDownloader:
         downloader = TestDownloader()
 
         # 测试非法字符移除
-        assert downloader._sanitize_filename('video<>:"/\\|?*') == 'video'
+        assert downloader._sanitize_filename('video<>:"/\\|?*') == 'video__'  # 路径分隔符替换为下划线，防止路径穿越
 
         # 测试空格处理
         assert downloader._sanitize_filename('  video  ') == 'video'

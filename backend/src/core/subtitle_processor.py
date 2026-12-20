@@ -9,6 +9,7 @@ import asyncio
 import logging
 import re
 import shutil
+import tempfile
 from pathlib import Path
 from typing import Optional, List, Dict, Callable, Any
 from datetime import datetime
@@ -660,6 +661,14 @@ print(json.dumps({{
                     process.communicate(),
                     timeout=300.0  # 5 分钟超时
                 )
+            except asyncio.CancelledError:
+                if process.returncode is None:
+                    try:
+                        process.kill()
+                    except ProcessLookupError:
+                        pass
+                    await process.wait()
+                raise
             except asyncio.TimeoutError:
                 logger.warning("FFmpeg extraction timed out after 300s, terminating process...")
                 try:
@@ -741,7 +750,10 @@ print(json.dumps({{
 
             # 使用队列在线程和异步之间传递进度
             import queue
+            import threading
             progress_queue: queue.Queue = queue.Queue()
+            # 任务被取消/暂停时通知转录线程尽快退出，避免后台继续占用 CPU/GPU
+            stop_event = threading.Event()
 
             # 在线程池中执行转录并收集所有结果
             def do_transcribe():
@@ -762,6 +774,9 @@ print(json.dumps({{
                 last_progress_time = 0
 
                 for i, seg in enumerate(segments_gen):
+                    if stop_event.is_set():
+                        logger.info("[Transcribe] Stop requested, aborting transcription thread")
+                        break
                     segments_list.append(seg)
 
                     # 每 10 段或每 30 秒音频打印一次日志
@@ -797,56 +812,61 @@ print(json.dumps({{
             executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
             transcribe_future = loop.run_in_executor(executor, do_transcribe)
 
-            # 同时处理进度更新
-            last_update_time = asyncio.get_event_loop().time()
-            transcription_done = False
-            while not transcription_done:
-                # 批量处理队列中的进度更新（取最新的）
-                latest_progress = None
-                got_done_signal = False
-                try:
-                    while True:
-                        progress_data = progress_queue.get_nowait()
-                        if progress_data is None:
-                            # 转录完成信号
-                            got_done_signal = True
-                            break
-                        latest_progress = progress_data
-                except queue.Empty:
-                    pass
-
-                # 发送最新的进度更新
-                if latest_progress is not None and progress_callback:
-                    progress, message = latest_progress
-                    await progress_callback(progress, message)
-                    last_update_time = asyncio.get_event_loop().time()
-
-                if got_done_signal:
-                    # 收到完成信号
-                    transcription_done = True
-                    break
-
-                # 检查转录是否完成
-                if transcribe_future.done():
-                    # 处理队列中剩余的进度更新
-                    while True:
-                        try:
+            try:
+                # 同时处理进度更新
+                last_update_time = asyncio.get_event_loop().time()
+                transcription_done = False
+                while not transcription_done:
+                    # 批量处理队列中的进度更新（取最新的）
+                    latest_progress = None
+                    got_done_signal = False
+                    try:
+                        while True:
                             progress_data = progress_queue.get_nowait()
                             if progress_data is None:
+                                # 转录完成信号
+                                got_done_signal = True
                                 break
-                            if progress_callback:
-                                progress, message = progress_data
-                                await progress_callback(progress, message)
-                        except queue.Empty:
-                            break
-                    break
+                            latest_progress = progress_data
+                    except queue.Empty:
+                        pass
 
-                # 短暂等待，避免忙等（每 200ms 检查一次）
-                await asyncio.sleep(0.2)
+                    # 发送最新的进度更新
+                    if latest_progress is not None and progress_callback:
+                        progress, message = latest_progress
+                        await progress_callback(progress, message)
+                        last_update_time = asyncio.get_event_loop().time()
 
-            # 获取结果
-            segments_list, info = await transcribe_future
-            executor.shutdown(wait=False)
+                    if got_done_signal:
+                        # 收到完成信号
+                        transcription_done = True
+                        break
+
+                    # 检查转录是否完成
+                    if transcribe_future.done():
+                        # 处理队列中剩余的进度更新
+                        while True:
+                            try:
+                                progress_data = progress_queue.get_nowait()
+                                if progress_data is None:
+                                    break
+                                if progress_callback:
+                                    progress, message = progress_data
+                                    await progress_callback(progress, message)
+                            except queue.Empty:
+                                break
+                        break
+
+                    # 短暂等待，避免忙等（每 200ms 检查一次）
+                    await asyncio.sleep(0.2)
+
+                # 获取结果
+                segments_list, info = await transcribe_future
+                executor.shutdown(wait=False)
+            except asyncio.CancelledError:
+                stop_event.set()
+                executor.shutdown(wait=False)
+                raise
 
             logger.info(f"[Transcribe] Thread completed")
             logger.info(f"Raw transcription: {len(segments_list)} segments")
@@ -997,17 +1017,17 @@ print(json.dumps({{
             # GoogleTranslator 支持 source='auto'
             # MyMemory 不支持 auto，必须传递具体语言代码
             translators = [
-                (GoogleTranslator(source='auto', target=target_google), 'Google Translate'),
-                (MyMemoryTranslator(source=source_mymemory, target=target_mymemory), 'MyMemory')
+                (lambda: GoogleTranslator(source='auto', target=target_google), 'Google Translate'),
+                (lambda: MyMemoryTranslator(source=source_mymemory, target=target_mymemory), 'MyMemory')
             ]
 
             # 测试哪个翻译引擎可用
             working_translator = None
             translator_name = None
 
-            for trans, name in translators:
+            for create_translator, name in translators:
                 try:
-                    # 测试翻译（在线程池中执行）
+                    trans = create_translator()
                     test_result = await asyncio.to_thread(trans.translate, "Hello")
                     if test_result and 'INVALID' not in test_result.upper() and 'NO SUPPORT' not in test_result.upper():
                         working_translator = trans
@@ -1066,7 +1086,7 @@ print(json.dumps({{
                                         if translated:
                                             translated_lines.append(translated)
                                         else:
-                                            translated_lines.append(line.strip())
+                                            raise ValueError("翻译服务返回了空内容")
                                     else:
                                         # 超长文本分块翻译
                                         chunks = [line[i:i+4000] for i in range(0, len(line), 4000)]
@@ -1087,6 +1107,8 @@ print(json.dumps({{
                     translated_blocks.append(block)
 
                 logger.info(f"Translation stats: {success_count} success, {fail_count} failed")
+                if fail_count:
+                    raise RuntimeError(f"{fail_count} 条字幕翻译失败")
                 return '\n'.join(translated_blocks)
 
             # 在线程池中执行翻译，避免阻塞事件循环
@@ -1101,6 +1123,21 @@ print(json.dumps({{
             logger.error(f"Translation failed: {e}")
             raise
 
+    @staticmethod
+    def _save_subtitle(directory: Path, stem: str, language: str, ext: str, content: str) -> Path:
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", language):
+            raise ValueError("无效的字幕语言")
+        for index in range(10000):
+            suffix = f" ({index})" if index else ""
+            candidate = directory / f"{stem}{suffix}.{language}.{ext}"
+            try:
+                with candidate.open("x", encoding="utf-8") as output:
+                    output.write(content)
+                return candidate
+            except FileExistsError:
+                continue
+        raise FileExistsError("没有可用的字幕文件名")
+
     async def process_video(
         self,
         video_path: str,
@@ -1112,6 +1149,7 @@ print(json.dumps({{
         progress_callback=None
     ) -> Dict:
         """完整的视频字幕处理流程"""
+        staging = None
         try:
             video_path = Path(video_path)
             output_dir = Path(output_dir)
@@ -1126,9 +1164,11 @@ print(json.dumps({{
             # 1. 提取音频 (0-20%)
             if progress_callback:
                 await progress_callback(10.0, "正在提取音频...")
-            audio_path = output_dir / f"{video_path.stem}_audio.wav"
+            staging = tempfile.TemporaryDirectory(dir=output_dir, prefix=".vidflow-sub-")
+            audio_path = Path(staging.name) / "audio.wav"
             logger.info("Step 1/3: Extracting audio...")
-            await self.extract_audio(str(video_path), str(audio_path))
+            if not await self.extract_audio(str(video_path), str(audio_path)):
+                raise RuntimeError("FFmpeg 提取音频失败，请检查媒体文件和音轨")
             if progress_callback:
                 await progress_callback(20.0, "音频提取完成")
 
@@ -1167,6 +1207,8 @@ print(json.dumps({{
 
             # 4. 生成字幕文件 (80-85%)
             output_files = []
+            srt_file = None
+            failed_languages = []
 
             logger.info(f"Generating subtitle files in formats: {formats}")
 
@@ -1181,8 +1223,9 @@ print(json.dumps({{
                 else:
                     continue
 
-                output_file = output_dir / f"{video_path.stem}.{detected_language}.{ext}"
-                output_file.write_text(content, encoding='utf-8')
+                output_file = self._save_subtitle(output_dir, video_path.stem, detected_language, ext, content)
+                if ext == "srt":
+                    srt_file = output_file
                 output_files.append(str(output_file))
                 logger.info(f"Generated subtitle file: {output_file}")
 
@@ -1214,49 +1257,34 @@ print(json.dumps({{
                             await progress_callback(progress, f"翻译字幕到 {target_lang}...")
 
                         try:
-                            # 读取原始 SRT 文件进行翻译
-                            srt_file = output_dir / f"{video_path.stem}.{detected_language}.srt"
-                            logger.info(f"Looking for SRT file: {srt_file}")
-                            if srt_file.exists():
-                                logger.info(f"Found SRT file, starting translation...")
-                                # 添加超时机制（最多 5 分钟）
-                                try:
-                                    translated_content = await asyncio.wait_for(
-                                        self._translate_srt_file(srt_file, target_lang, detected_language),
-                                        timeout=300.0
-                                    )
-                                    # 保存翻译后的文件
-                                    translated_file = output_dir / f"{video_path.stem}.{target_lang}.srt"
-                                    translated_file.write_text(translated_content, encoding='utf-8')
-                                    output_files.append(str(translated_file))
-                                    logger.info(f"Translation to {target_lang} completed, saved to: {translated_file}")
-                                except asyncio.TimeoutError:
-                                    logger.warning(f"Translation to {target_lang} timed out after 5 minutes, skipping")
-                                    if progress_callback:
-                                        await progress_callback(progress, f"翻译 {target_lang} 超时，已跳过")
-                            else:
-                                logger.error(f"SRT file not found: {srt_file}")
-                                if progress_callback:
-                                    await progress_callback(progress, f"找不到原始字幕文件，无法翻译")
-                        except Exception as e:
-                            logger.error(f"Translation to {target_lang} failed: {e}")
-                            if progress_callback:
-                                await progress_callback(progress, f"翻译 {target_lang} 失败: {str(e)[:50]}")
+                            if srt_file is None:
+                                srt_file = Path(staging.name) / "source.srt"
+                                srt_file.write_text(self.format_srt(segments), encoding="utf-8")
+                            translated_content = await asyncio.wait_for(
+                                self._translate_srt_file(srt_file, target_lang, detected_language),
+                                timeout=300.0,
+                            )
+                            if not translated_content.strip():
+                                raise ValueError("翻译结果为空")
+                            translated_file = self._save_subtitle(
+                                output_dir, video_path.stem, target_lang, "srt", translated_content
+                            )
+                            output_files.append(str(translated_file))
+                        except Exception as exc:
+                            failed_languages.append(target_lang)
+                            logger.warning("Subtitle translation failed for %s: %s", target_lang, type(exc).__name__)
 
             if progress_callback:
                 await progress_callback(98.0, "清理临时文件...")
 
-            # 6. 清理临时文件
-            if audio_path.exists():
-                audio_path.unlink()
-
-            if progress_callback:
+            if progress_callback and not failed_languages:
                 await progress_callback(100.0, "处理完成")
 
             logger.info(f"Video processing completed: {len(output_files)} files generated")
 
             return {
-                "success": True,
+                "success": not failed_languages,
+                "failed_languages": failed_languages,
                 "output_files": output_files,
                 "language": detected_language,
                 "segments_count": len(segments),
@@ -1266,6 +1294,9 @@ print(json.dumps({{
         except Exception as e:
             logger.error(f"Video processing failed: {e}")
             raise
+        finally:
+            if staging is not None:
+                staging.cleanup()
 
 # 全局处理器实例
 _subtitle_processor = None

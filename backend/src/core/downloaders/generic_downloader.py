@@ -15,7 +15,7 @@ import yt_dlp
 from src.core.tool_manager import get_tool_manager
 from src.core.cookie_storage import cookiefile_for_ytdlp, read_cookie_file
 from src.core.cookie_helper import get_browser_page_capture
-from .base_downloader import BaseDownloader
+from .base_downloader import BaseDownloader, detect_platform
 from .proxy_config import get_ydl_proxy_opts
 
 logger = logging.getLogger(__name__)
@@ -217,7 +217,6 @@ class GenericDownloader(BaseDownloader):
         """获取视频信息"""
         try:
             # Vimeo URL 转换（绕过登录要求）
-            original_url = url
             if 'vimeo.com' in url.lower() and 'player.vimeo.com' not in url.lower():
                 url = self._convert_vimeo_url(url)
 
@@ -367,14 +366,8 @@ class GenericDownloader(BaseDownloader):
 
             output_path = output_path or str(self.output_dir)
 
-            output_format: Optional[str] = None
-            if format_id:
-                fid = str(format_id).strip().lower()
-                if fid in ('mp4', 'mkv', 'webm', 'mp3'):
-                    output_format = fid
-
-            format_quality = 'audio' if output_format == 'mp3' else quality
-            merge_format = output_format if output_format in ('mp4', 'mkv', 'webm') else 'mp4'
+            output_format = (format_id or '').strip().lower()
+            format_quality = 'audio' if output_format in ('mp3', 'm4a') else quality
 
             # 检测平台以优化配置
             platform = self._detect_platform(url)
@@ -397,7 +390,7 @@ class GenericDownloader(BaseDownloader):
                 'quiet': False,
                 'no_warnings': False,
                 'progress_hooks': [],
-                'merge_output_format': merge_format,
+                'merge_output_format': 'mp4',
                 # 通用反爬配置
                 'http_headers': {
                     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
@@ -422,14 +415,6 @@ class GenericDownloader(BaseDownloader):
             ffmpeg_path = tool_mgr.get_ffmpeg_path()
             if ffmpeg_path:
                 ydl_opts['ffmpeg_location'] = str(Path(ffmpeg_path).parent)
-
-            if output_format == 'mp3':
-                ydl_opts.pop('merge_output_format', None)
-                ydl_opts['postprocessors'] = [{
-                    'key': 'FFmpegExtractAudio',
-                    'preferredcodec': 'mp3',
-                    'preferredquality': '0',
-                }]
 
             # 针对国内平台优化
             if platform in ['xiaohongshu', 'xinpianchang', 'douyin', 'weixin', 'tencent', 'youku', 'iqiyi', 'bilibili']:
@@ -493,12 +478,14 @@ class GenericDownloader(BaseDownloader):
             if getattr(self, '_use_cookie_in_smart_mode', True):
                 cookie_path = self._get_platform_cookie_path(url)
 
+            self._configure_output(ydl_opts, output_format)
+
             # 取消检查标志（用于在 progress_hook 中检查）
             cancel_checker = None
             if task_id:
                 try:
                     from src.core.download_queue import get_download_queue
-                    cancel_checker = get_download_queue()
+                    cancel_checker = get_download_queue().stop_checker(task_id)
                 except Exception:
                     pass
 
@@ -518,7 +505,7 @@ class GenericDownloader(BaseDownloader):
 
                 def progress_hook(d):
                     # 检查任务是否被取消
-                    if cancel_checker and task_id and cancel_checker.is_task_cancelled_sync(task_id):
+                    if cancel_checker and cancel_checker():
                         logger.info(f"Task {task_id} cancelled, raising exception to stop download")
                         raise Exception(f"Download cancelled by user")
 
@@ -629,9 +616,8 @@ class GenericDownloader(BaseDownloader):
                             actual_quality = f'{quality_match.group(1)}p'
                     return {
                         'title': browser_capture['title'] if browser_capture else info.get('title', 'Unknown'),
-                        'filename': ydl.prepare_filename(info),
+                        **self._downloaded_file(ydl, info),
                         'duration': browser_capture['duration'] if browser_capture else info.get('duration', 0),
-                        'filesize': info.get('filesize', 0),
                         'actual_quality': actual_quality,
                     }
 
@@ -665,41 +651,7 @@ class GenericDownloader(BaseDownloader):
                 })
             raise Exception(f"Failed to download video: {str(e)}")
 
-    def _detect_platform(self, url: str) -> str:
-        """检测视频平台"""
-        url_lower = url.lower()
-
-        if 'youtube.com' in url_lower or 'youtu.be' in url_lower:
-            return 'youtube'
-        elif 'bilibili.com' in url_lower:
-            return 'bilibili'
-        # ✅ 先检查 TikTok，再检查 Douyin（避免误匹配）
-        elif 'tiktok.com' in url_lower:
-            return 'tiktok'
-        elif 'douyin.com' in url_lower or 'v.douyin.com' in url_lower:
-            return 'douyin'
-        elif 'twitter.com' in url_lower or 'x.com' in url_lower:
-            return 'twitter'
-        elif 'instagram.com' in url_lower:
-            return 'instagram'
-        elif 'facebook.com' in url_lower:
-            return 'facebook'
-        elif 'xiaohongshu.com' in url_lower:
-            return 'xiaohongshu'
-        elif 'xinpianchang.com' in url_lower:
-            return 'xinpianchang'
-        elif 'weixin' in url_lower or 'qq.com/channels' in url_lower:
-            return 'weixin'
-        elif 'v.qq.com' in url_lower:
-            return 'tencent'
-        elif 'youku.com' in url_lower:
-            return 'youku'
-        elif 'iqiyi.com' in url_lower:
-            return 'iqiyi'
-        elif 'vimeo.com' in url_lower or 'player.vimeo.com' in url_lower:
-            return 'vimeo'
-        else:
-            return 'generic'
+    _detect_platform = staticmethod(detect_platform)
 
     def _get_platform_cookie_path(self, url: str) -> Optional[Path]:
         """
@@ -711,23 +663,5 @@ class GenericDownloader(BaseDownloader):
         Returns:
             Cookie 文件路径，如果不存在则返回 None
         """
-        # 使用统一的 Cookie 目录获取函数（支持打包环境）
-        from .cookie_manager import get_cookie_base_dir
-        cookie_dir = get_cookie_base_dir()
-
-        # 根据平台选择 Cookie 文件
-        platform = self._detect_platform(url)
-
-        # 使用统一的 Cookie 映射（从 cookie_manager 导入）
-        from .cookie_manager import PLATFORM_COOKIE_MAP
-
-        cookie_filename = PLATFORM_COOKIE_MAP.get(platform)
-        if not cookie_filename:
-            return None
-
-        cookie_file = cookie_dir / cookie_filename
-        if cookie_file.exists():
-            logger.debug(f"Found cookie file for {platform}: {cookie_file}")
-            return cookie_file
-
-        return None
+        from .cookie_manager import get_cookie_path_for_platform
+        return get_cookie_path_for_platform(self._detect_platform(url))

@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { invoke } from './TauriIntegration';
 import { useTaskProgress, DownloadTask, SubtitleTask, BurnSubtitleTask } from '../contexts/TaskProgressContext';
 import { Card, CardContent, CardHeader, CardTitle } from './ui/card';
@@ -11,6 +11,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '.
 import { Checkbox } from './ui/checkbox';
 import { toast } from 'sonner';
 import { TaskThumbnail } from './TaskThumbnail';
+import { DeleteTaskDialog } from './DeleteTaskDialog';
 import {
   Search,
   Download,
@@ -31,14 +32,14 @@ import {
 } from 'lucide-react';
 
 export function TaskManager() {
-  const { downloads: tasks, subtitleTasks, burnTasks, refreshAll, refreshDownloads, refreshSubtitles, refreshBurns, loading: tasksLoading } = useTaskProgress();
-  const [filteredTasks, setFilteredTasks] = useState<DownloadTask[]>([]);
+  const { downloads: tasks, downloadError, subtitleTasks, burnTasks, refreshAll, refreshDownloads, refreshSubtitles, refreshBurns, loading: tasksLoading } = useTaskProgress();
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [platformFilter, setPlatformFilter] = useState<string>('all');
   const [selectedTasks, setSelectedTasks] = useState<Set<string>>(new Set());
   const [sortBy, setSortBy] = useState<string>('date_desc');
   const [activeTab, setActiveTab] = useState<string>('downloads');
+  const [pendingDeleteIds, setPendingDeleteIds] = useState<string[]>([]);
 
   useEffect(() => {
     // 初始刷新
@@ -48,13 +49,13 @@ export function TaskManager() {
   // 注意：轮询已由 TaskProgressContext 全局管理，这里不需要额外的轮询
 
   // 过滤和排序任务
-  useEffect(() => {
+  const filteredTasks = useMemo(() => {
     let filtered = [...tasks];
 
     // 搜索过滤
     if (searchQuery) {
       filtered = filtered.filter(task =>
-        task.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
+        (task.title || '').toLowerCase().includes(searchQuery.toLowerCase()) ||
         task.url.toLowerCase().includes(searchQuery.toLowerCase())
       );
     }
@@ -77,29 +78,55 @@ export function TaskManager() {
         case 'date_asc':
           return new Date(a.created_at).getTime() - new Date(b.created_at).getTime();
         case 'name_asc':
-          return a.title.localeCompare(b.title);
+          return (a.title || '').localeCompare(b.title || '');
         case 'name_desc':
-          return b.title.localeCompare(a.title);
+          return (b.title || '').localeCompare(a.title || '');
         default:
           return 0;
       }
     });
 
-    setFilteredTasks(filtered);
+    return filtered;
   }, [tasks, searchQuery, statusFilter, platformFilter, sortBy]);
 
-  // 删除任务（同时删除本机文件）
-  const handleDeleteTask = async (taskId: string) => {
-    try {
-      const res: any = await invoke('delete_download_task', { task_id: taskId });
-      const fileDeleted = res?.file_deleted;
-      toast.success(fileDeleted ? '任务和文件已删除' : '任务已删除');
-      refreshDownloads();
-    } catch (error) {
-      toast.error('删除失败', {
-        description: error instanceof Error ? error.message : '操作失败'
-      });
+  const visibleSelection = filteredTasks.filter(task => selectedTasks.has(task.task_id));
+  const allSelected = filteredTasks.length > 0 && visibleSelection.length === filteredTasks.length;
+  const deleteTargets = filteredTasks.filter(task => pendingDeleteIds.includes(task.task_id));
+
+  useEffect(() => {
+    setSelectedTasks(previous => {
+      if (!previous.size) return previous;
+      const visible = filteredTasks.filter(task => previous.has(task.task_id));
+      return visible.length === previous.size ? previous : new Set(visible.map(task => task.task_id));
+    });
+  }, [filteredTasks]);
+
+  // 删除任务（先确认，可选是否同时删除本机文件）
+  const handleDeleteTask = (taskId: string) => {
+    setPendingDeleteIds([taskId]);
+  };
+
+  const confirmDeleteTasks = async (deleteFile: boolean) => {
+    setPendingDeleteIds([]);
+    const deleted = new Set<string>();
+    const failures: string[] = [];
+    let fileCount = 0;
+    for (const task of deleteTargets) {
+      try {
+        const result = await invoke('delete_download_task', {
+          task_id: task.task_id,
+          delete_file: deleteFile && task.status === 'completed',
+        });
+        if (result?.file_deleted) fileCount++;
+        deleted.add(task.task_id);
+      } catch {
+        failures.push(task.title || task.task_id);
+      }
     }
+    setSelectedTasks(prev => new Set([...prev].filter(id => !deleted.has(id))));
+    if (deleted.size) toast.success(`已删除 ${deleted.size} 个任务，${fileCount} 个文件`);
+    if (failures.length) toast.error(`${failures.length} 个任务删除失败`, { description: failures.join('、') });
+    await refreshDownloads();
   };
 
   // 暂停任务
@@ -259,26 +286,17 @@ export function TaskManager() {
 
   // 批量删除
   const handleBatchDelete = async () => {
-    if (selectedTasks.size === 0) {
+    if (visibleSelection.length === 0) {
       toast.error('请先选择任务');
       return;
     }
 
-    try {
-      for (const taskId of selectedTasks) {
-        await invoke('delete_download_task', { task_id: taskId });
-      }
-      toast.success(`已删除 ${selectedTasks.size} 个任务`);
-      setSelectedTasks(new Set());
-      refreshDownloads();
-    } catch (error) {
-      toast.error('批量删除失败');
-    }
+    setPendingDeleteIds(visibleSelection.map(task => task.task_id));
   };
 
   // 全选/取消全选
   const handleToggleAll = () => {
-    if (selectedTasks.size === filteredTasks.length) {
+    if (allSelected) {
       setSelectedTasks(new Set());
     } else {
       setSelectedTasks(new Set(filteredTasks.map(t => t.task_id)));
@@ -588,17 +606,18 @@ export function TaskManager() {
       </Card>
 
       {/* Batch Actions */}
-      {selectedTasks.size > 0 && (
+      {visibleSelection.length > 0 && (
         <Card className="border-primary">
           <CardContent className="p-4">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-3">
                 <Checkbox
-                  checked={selectedTasks.size === filteredTasks.length}
+                  aria-label="选择全部可见任务"
+                  checked={allSelected}
                   onCheckedChange={handleToggleAll}
                 />
                 <span className="text-sm font-medium">
-                  已选择 {selectedTasks.size} 项
+                  已选择 {visibleSelection.length} 项
                 </span>
               </div>
               <div className="flex gap-2">
@@ -625,17 +644,18 @@ export function TaskManager() {
               <Badge variant="secondary">{filteredTasks.length} 个任务</Badge>
             </div>
             <Button variant="ghost" size="sm" onClick={handleToggleAll}>
-              {selectedTasks.size === filteredTasks.length ? '取消全选' : '全选'}
+              {allSelected ? '取消全选' : '全选'}
             </Button>
           </CardTitle>
         </CardHeader>
         <CardContent>
+          {downloadError && <p role="alert" className="text-sm text-destructive">下载列表刷新失败，正在重试</p>}
           {tasksLoading ? (
             <div className="text-center py-12 text-muted-foreground">
               <Download className="size-12 mx-auto mb-4 animate-bounce" />
               <p>加载任务列表...</p>
             </div>
-          ) : filteredTasks.length === 0 ? (
+          ) : downloadError && !tasks.length ? null : filteredTasks.length === 0 ? (
             <div className="text-center py-12 text-muted-foreground">
               <FileVideo className="size-12 mx-auto mb-4 opacity-50" />
               <p className="text-lg font-medium mb-2">暂无任务</p>
@@ -650,6 +670,7 @@ export function TaskManager() {
                       {/* Checkbox */}
                       <div className="flex items-start pt-1">
                         <Checkbox
+                          aria-label={`选择任务 ${task.title || task.task_id}`}
                           checked={selectedTasks.has(task.task_id)}
                           onCheckedChange={(checked) => {
                             const newSelected = new Set(selectedTasks);
@@ -760,7 +781,7 @@ export function TaskManager() {
 
                         {/* Actions */}
                         <div className="flex gap-2">
-                          {task.status === 'downloading' && (
+                          {task.can_pause !== false && task.status === 'downloading' && (
                             <Button
                               size="sm"
                               variant="outline"
@@ -770,7 +791,7 @@ export function TaskManager() {
                               暂停
                             </Button>
                           )}
-                          {task.status === 'paused' && (
+                          {task.can_pause !== false && task.status === 'paused' && (
                             <Button
                               size="sm"
                               variant="outline"
@@ -800,7 +821,7 @@ export function TaskManager() {
                               打开文件夹
                             </Button>
                           )}
-                          {task.status === 'failed' && (
+                          {(task.status === 'failed' || task.status === 'cancelled') && (
                             <Button
                               size="sm"
                               variant="outline"
@@ -1109,6 +1130,14 @@ export function TaskManager() {
           </Card>
         </TabsContent>
       </Tabs>
+
+      <DeleteTaskDialog
+        open={deleteTargets.length > 0}
+        onOpenChange={(open) => !open && setPendingDeleteIds([])}
+        titles={deleteTargets.map(task => task.title || task.task_id)}
+        completedCount={deleteTargets.filter(t => t.status === 'completed').length}
+        onConfirm={confirmDeleteTasks}
+      />
     </div>
   );
 }

@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -26,6 +27,8 @@ else:
     BASE_DIR = Path(__file__).parent.parent.parent
 
 DATA_DIR = BASE_DIR / 'data'
+if os.environ.get('VIDFLOW_TEST_DATA_DIR') and 'pytest' in sys.modules:
+    DATA_DIR = Path(os.environ['VIDFLOW_TEST_DATA_DIR'])
 CONFIG_FILE = DATA_DIR / 'config.json'
 
 
@@ -63,6 +66,7 @@ def get_default_config() -> Dict[str, Any]:
             'max_concurrent': 3,
             'auto_subtitle': False,
             'auto_translate': False,
+            'online_translation_confirmed': False,
         },
         'subtitle': {
             'default_model': 'base',
@@ -81,7 +85,7 @@ def get_default_config() -> Dict[str, Any]:
             },
             'notifications': True,
             'auto_update': True,
-            'update_server_url': '',
+            'update_server_url': 'https://updates.shcrystal.top',
             'save_history': True,
             'log_level': 'INFO',
             'log_format': '%(asctime)s - %(name)s - %(levelname)s - %(message)s',
@@ -104,9 +108,42 @@ def migrate_config(old_config: Dict[str, Any], old_version: str) -> Dict[str, An
     return migrated
 
 
+def _validate_preferences(config: Dict[str, Any], *, repair: bool = False):
+    """Reject invalid writes and recover individual bad fields in older files."""
+    defaults = get_default_config() if repair else {}
+    for section in ("download", "app", "advanced"):
+        if not isinstance(config.get(section), dict):
+            if not repair:
+                raise ValueError(f"{section} must be an object")
+            config[section] = defaults[section]
+
+    def check(section, field, valid):
+        if valid:
+            return
+        if not repair:
+            raise ValueError(f"Invalid setting: {section}.{field}")
+        config[section][field] = defaults[section][field]
+
+    download = config["download"]
+    for field in ("auto_subtitle", "auto_translate", "online_translation_confirmed"):
+        check("download", field, isinstance(download.get(field), bool))
+    limit = download.get("max_concurrent")
+    check("download", "max_concurrent", type(limit) is int and 1 <= limit <= 10)
+    path = download.get("default_path")
+    check("download", "default_path", isinstance(path, str) and "\x00" not in path and Path(path).is_absolute())
+    check("download", "default_format", download.get("default_format") in ("mp4", "mkv", "webm", "mp3", "m4a"))
+    check("download", "default_quality", download.get("default_quality") in (
+        "best", "8k", "4k", "2160p", "1440p", "1080p", "720p", "480p", "360p", "audio",
+    ))
+    check("app", "theme", config["app"].get("theme") in ("light", "dark", "auto"))
+    check("app", "language", config["app"].get("language") in ("zh-CN", "en"))
+    for field in ("auto_update", "save_history", "notifications"):
+        check("advanced", field, isinstance(config["advanced"].get(field), bool))
+
+
 class ConfigManager:
     def __init__(self, config_file: Optional[Path] = None):
-        self.config_file = config_file or CONFIG_FILE
+        self.config_file = Path(config_file) if config_file else CONFIG_FILE
         self.config: Dict[str, Any] = {}
         self.load_config()
 
@@ -128,10 +165,14 @@ class ConfigManager:
                         loaded_config['_config_version'] = CONFIG_VERSION
 
                 self.config = self._merge_config(get_default_config(), loaded_config)
+                _validate_preferences(self.config, repair=True)
                 logger.info('Configuration loaded from %s', self.config_file)
 
                 if config_version != CONFIG_VERSION:
-                    self.save_config()
+                    try:
+                        self.save_config()
+                    except OSError as exc:
+                        logger.warning('Using migrated settings without persisting them: %s', exc)
             else:
                 self.config = get_default_config()
                 self.save_config()
@@ -143,18 +184,41 @@ class ConfigManager:
         return self.config
 
     def save_config(self):
+        self._persist(self.config)
+
+    def _persist(self, updated: Dict[str, Any]):
+        _validate_preferences(updated)
+        path = updated["download"]["default_path"]
+        if path != self.get("download.default_path"):
+            directory = Path(path)
+            if os.name == "nt":
+                for part in directory.parts[1:]:
+                    if part == "..":
+                        continue
+                    if (part.endswith((" ", ".")) or Path(part).is_reserved()
+                            or any(ch in '<>:"|?*' or ord(ch) < 32 for ch in part)):
+                        raise ValueError("下载路径包含 Windows 不允许的文件夹名称")
+            # 新文件夹可在下载时创建，但已有的上级路径必须是目录。
+            while not directory.exists() and directory != directory.parent:
+                directory = directory.parent
+            if not directory.is_dir():
+                raise ValueError("下载路径或其上级目录不可用，请选择有效的文件夹")
+        updated['_config_version'] = CONFIG_VERSION
+        self.config_file.parent.mkdir(parents=True, exist_ok=True)
+        temporary = None
         try:
-            DATA_DIR.mkdir(parents=True, exist_ok=True)
-
-            if isinstance(self.config, dict) and self.config.get('_config_version') != CONFIG_VERSION:
-                self.config['_config_version'] = CONFIG_VERSION
-
-            with open(self.config_file, 'w', encoding='utf-8') as handle:
-                json.dump(self.config, handle, indent=2, ensure_ascii=False)
-
-            logger.info('Configuration saved to %s', self.config_file)
-        except Exception as exc:
-            logger.error('Failed to save config: %s', exc)
+            with tempfile.NamedTemporaryFile(
+                mode='w', encoding='utf-8', dir=self.config_file.parent, delete=False
+            ) as handle:
+                temporary = Path(handle.name)
+                json.dump(updated, handle, indent=2, ensure_ascii=False)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, self.config_file)
+            self.config = updated
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
     def get(self, key_path: str, default: Any = None) -> Any:
         value: Any = self.config
@@ -167,7 +231,8 @@ class ConfigManager:
 
     def set(self, key_path: str, value: Any):
         keys = key_path.split('.')
-        config = self.config
+        updated = self.get_all()
+        config = updated
 
         for key in keys[:-1]:
             if key not in config or not isinstance(config[key], dict):
@@ -175,15 +240,13 @@ class ConfigManager:
             config = config[key]
 
         config[keys[-1]] = value
-        self.save_config()
+        self._persist(updated)
 
     def update(self, updates: Dict[str, Any]):
-        self.config = self._merge_config(self.config, updates)
-        self.save_config()
+        self._persist(self._merge_config(self.config, updates))
 
     def reset(self):
-        self.config = get_default_config()
-        self.save_config()
+        self._persist(get_default_config())
         logger.info('Configuration reset to default')
 
     def _merge_config(self, base: Dict[str, Any], updates: Dict[str, Any]) -> Dict[str, Any]:

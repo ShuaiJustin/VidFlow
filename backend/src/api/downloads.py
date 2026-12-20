@@ -2,16 +2,17 @@
 下载相关 API 路由
 """
 from fastapi import APIRouter, HTTPException, Depends
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, field_validator, model_validator
 from typing import Optional, List
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, desc
+from sqlalchemy import select, desc, func, update
 import logging
 import re
 import uuid
 import asyncio
 from datetime import datetime
 
+from src.api import channels
 from src.core.downloader import Downloader
 from src.core.download_queue import get_download_queue
 from src.core.config_manager import get_config_manager
@@ -51,7 +52,7 @@ class VideoInfoRequest(BaseModel):
     def validate_url(cls, v):
         from urllib.parse import urlparse
         result = urlparse(v)
-        if not all([result.scheme, result.netloc]):
+        if result.scheme not in ('http', 'https') or not result.netloc:
             raise ValueError('Invalid URL format')
         return v
 
@@ -61,12 +62,33 @@ class DownloadRequest(BaseModel):
     output_path: Optional[str] = None
     format_id: Optional[str] = None
 
+    @model_validator(mode='after')
+    def normalize_audio_output(self):
+        defaults = get_config_manager().get("download")
+        explicit_quality = "quality" in self.model_fields_set
+        explicit_format = "format_id" in self.model_fields_set
+        if not explicit_quality:
+            self.quality = defaults["default_quality"]
+            if self.quality == "audio" and (self.format_id or "").strip().lower() in ("mp4", "webm", "mkv"):
+                self.quality = "best"
+        if not explicit_format:
+            self.format_id = defaults["default_format"]
+            if explicit_quality and self.quality.strip().lower() != "audio" and self.format_id in ("mp3", "m4a"):
+                self.format_id = "mp4"
+        if not self.output_path:
+            self.output_path = defaults["default_path"]
+        fmt = (self.format_id or '').strip().lower()
+        if fmt in ('mp3', 'm4a') or (self.quality.strip().lower() == 'audio' and fmt in ('', 'mp4', 'webm', 'mkv')):
+            self.quality = 'audio'
+            self.format_id = 'm4a' if fmt == 'm4a' else 'mp3'
+        return self
+
     @field_validator('url')
     @classmethod
     def validate_url(cls, v):
         from urllib.parse import urlparse
         result = urlparse(v)
-        if not all([result.scheme, result.netloc]):
+        if result.scheme not in ('http', 'https') or not result.netloc:
             raise ValueError('Invalid URL format')
         return v
 
@@ -76,7 +98,7 @@ def _apply_download_result(task: DownloadTask, result_data: dict) -> None:
     task.filename = result_data.get('filename')
     task.filesize = result_data.get('filesize')
     actual_quality = str(result_data.get('actual_quality') or '').strip()
-    if actual_quality:
+    if actual_quality and task.quality != "audio":
         task.quality = actual_quality
     task.completed_at = datetime.now()
     task.progress = 100.0
@@ -216,21 +238,15 @@ async def start_download(
         # 创建任务ID
         task_id = str(uuid.uuid4())
 
-        # 设置默认输出路径
+        from pathlib import Path
         output_path = request.output_path
-        if not output_path:
-            # 使用默认路径: Downloads/VidFlow
-            import os
-            from pathlib import Path
-            home_dir = os.path.expanduser("~")
-            output_path = os.path.join(home_dir, "Downloads", "VidFlow")
-            # 确保目录存在
-            Path(output_path).mkdir(parents=True, exist_ok=True)
+        Path(output_path).mkdir(parents=True, exist_ok=True)
 
         # 创建数据库任务记录
         task = DownloadTask(
             task_id=task_id,
             url=request.url,
+            save_history=get_config_manager().get("advanced.save_history", True),
             title=video_info.get('title'),
             platform=video_info.get('platform'),
             thumbnail=video_info.get('thumbnail'),
@@ -277,46 +293,75 @@ async def start_download(
         raise HTTPException(status_code=400, detail=f"启动下载失败: {error_msg}")
 
 async def _process_queue():
-    """处理下载队列"""
-    try:
-        # 尝试启动下一个任务
+    """处理下载队列，直到没有空闲槽位或等待中的任务"""
+    while True:
         next_task_id = await download_queue.start_next_task()
-        if next_task_id:
-            logger.info(f"Processing next task from queue: {next_task_id}")
+        if not next_task_id:
+            break
+        worker = None
+        try:
             # 获取任务信息 - 使用 AsyncSessionLocal 而不是 get_session
             async with AsyncSessionLocal() as db:
                 result = await db.execute(
                     select(DownloadTask).where(DownloadTask.task_id == next_task_id)
                 )
                 task = result.scalar_one_or_none()
-                if task:
-                    # 创建请求对象
-                    request = DownloadRequest(
-                        url=task.url,
-                        quality=task.quality or 'best',
-                        output_path=task.output_path,
-                        format_id=task.format_id
-                    )
-                    # 执行下载 - 不传递db会话，让任务自己创建新会话
-                    import asyncio
-                    t = asyncio.create_task(_execute_download(next_task_id, request))
-                    # 注册运行中的任务以便取消
-                    await download_queue.register_running_task(next_task_id, t)
-                    t.add_done_callback(_handle_task_exception)
-    except Exception as e:
-        logger.error(f"Error processing queue: {e}")
+            if not task or task.status != "pending":
+                await download_queue.complete_task(next_task_id)
+                continue
+            # 创建请求对象
+            request = DownloadRequest(
+                url=task.url,
+                quality=task.quality or 'best',
+                output_path=task.output_path,
+                format_id=task.format_id
+            )
+            # 执行下载 - 不传递db会话，让任务自己创建新会话
+            worker = asyncio.create_task(_execute_download(next_task_id, request))
+            await download_queue.register_running_task(next_task_id, worker)
+            worker.add_done_callback(_handle_task_exception)
+        except Exception:
+            logger.exception("Unable to start download %s", next_task_id)
+            if worker is not None:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+            await download_queue.complete_task(next_task_id)
+            await _mark_start_failed(next_task_id)
+
+
+async def _mark_start_failed(task_id: str):
+    try:
+        async with AsyncSessionLocal() as db:
+            await db.execute(
+                update(DownloadTask)
+                .where(DownloadTask.task_id == task_id, DownloadTask.status == "pending")
+                .values(status="failed", error_message="任务启动失败，请重试", completed_at=datetime.now())
+            )
+            await db.commit()
+    except Exception:
+        logger.exception("Unable to record start failure for %s", task_id)
 
 
 async def _execute_download(task_id: str, request: DownloadRequest):
-    """在后台执行下载"""
+    # 会话创建也可能失败，调度名额必须在会话作用域外释放。
+    try:
+        await _download_with_session(task_id, request)
+    except Exception:
+        logger.exception("Unable to open download session for %s", task_id)
+        await _mark_start_failed(task_id)
+    finally:
+        await download_queue.complete_task(task_id)
+        asyncio.create_task(_process_queue()).add_done_callback(_handle_task_exception)
+
+
+async def _download_with_session(task_id: str, request: DownloadRequest):
     async with AsyncSessionLocal() as db:
         try:
             result = await db.execute(
                 select(DownloadTask).where(DownloadTask.task_id == task_id)
             )
             task = result.scalar_one_or_none()
-            if not task:
-                logger.error(f"Download task not found: {task_id}")
+            if not task or task.status != 'pending':
                 return
 
             task.status = 'downloading'
@@ -325,6 +370,9 @@ async def _execute_download(task_id: str, request: DownloadRequest):
 
             # 进度更新的节流控制
             last_db_update = [0.0]  # 使用列表以便在闭包中修改
+            last_db_progress = [float(task.progress or 0)]
+            # WebSocket 推送节流：yt-dlp 每读一个数据块就回调一次，不节流会刷爆前端渲染
+            last_ws_push = [0.0]
             # 取消检查标志
             cancel_check_interval = 1.0  # 每秒检查一次取消状态
             last_cancel_check = [0.0]
@@ -355,7 +403,11 @@ async def _execute_download(task_id: str, request: DownloadRequest):
                     speed = progress_data.get('speed', 0) or 0
                     eta = progress_data.get('eta', 0) or 0
 
-                    # 先通过 WebSocket 推送（实时更新UI）
+                    # 先通过 WebSocket 推送（实时更新UI），最多每 0.3 秒一次
+                    if current_time - last_ws_push[0] >= 0.3 or progress >= 100:
+                        last_ws_push[0] = current_time
+                    else:
+                        return
                     try:
                         from src.core.websocket_manager import get_ws_manager
                         ws_manager = get_ws_manager()
@@ -373,7 +425,7 @@ async def _execute_download(task_id: str, request: DownloadRequest):
                     # 降低数据库写入频率：每2秒或进度变化超过5%才写入数据库
                     should_update_db = (
                         current_time - last_db_update[0] >= 2.0 or  # 每2秒更新一次
-                        abs(progress - (task.progress or 0)) >= 5.0  # 进度变化超过5%
+                        abs(progress - last_db_progress[0]) >= 5.0  # 进度变化超过5%
                     )
 
                     if should_update_db:
@@ -392,6 +444,7 @@ async def _execute_download(task_id: str, request: DownloadRequest):
                                     update_task.eta = eta
                                     await update_db.commit()
                                     last_db_update[0] = current_time
+                                    last_db_progress[0] = progress
                                     logger.debug(f"Progress saved to DB for {task_id}: {progress:.1f}%")
                             except Exception as db_err:
                                 logger.warning(f"DB update skipped for {task_id}: {db_err}")
@@ -429,12 +482,15 @@ async def _execute_download(task_id: str, request: DownloadRequest):
                 'status': 'completed',
                 'progress': 100.0,
                 'filename': task.filename,
+                'title': task.title,
                 'file_path': file_path,
                 'filesize': task.filesize,
                 'quality': task.quality,
             })
 
             logger.info(f"Download completed: {task_id}")
+            from src.api.subtitle import generate_after_download
+            await generate_after_download(file_path, task.title)
 
         except asyncio.CancelledError:
             # 检查是暂停还是取消
@@ -492,14 +548,11 @@ async def _execute_download(task_id: str, request: DownloadRequest):
                             task.status = 'failed'
                             task.error_message = error_msg
                             await fail_db.commit()
+                            await get_ws_manager().send_download_progress(task_id, {
+                                "status": "failed", "title": task.title,
+                            })
                 except Exception as fail_err:
                     logger.error(f"Error updating task status on failure: {fail_err}")
-        finally:
-            # 从队列中移除完成/失败的任务
-            await download_queue.complete_task(task_id)
-            # 处理队列中的下一个任务（asyncio 已在文件顶部导入）
-            t = asyncio.create_task(_process_queue())
-            t.add_done_callback(_handle_task_exception)
 
 @router.post("/tasks/{task_id}/cancel")
 async def cancel_task(task_id: str):
@@ -507,26 +560,36 @@ async def cancel_task(task_id: str):
     取消下载任务
     """
     try:
-        success = await download_queue.cancel_task(task_id)
-
-        # 即使队列中没有（可能已完成），也要更新数据库状态
         async with AsyncSessionLocal() as db:
             result = await db.execute(
                 select(DownloadTask).where(DownloadTask.task_id == task_id)
             )
             task = result.scalar_one_or_none()
 
-            if task and task.status in ['pending', 'downloading', 'paused']:
-                task.status = 'cancelled'
-                task.error_message = '用户取消下载'
-                await db.commit()
+            if not task:
+                raise HTTPException(status_code=404, detail="Task not found")
 
-        if success:
-            return {"status": "success", "message": "Task cancelled"}
-        else:
-            # 如果队列中没有，可能已经完成或失败
-            return {"status": "warning", "message": "Task not active or already cancelled"}
+            if channels.is_channel_task(task) and task_id not in download_queue.task_info:
+                result = await channels.cancel_download(channels.CancelDownloadRequest(task_id=task_id))
+                return {"status": "success" if result["success"] else "warning", "message": result["message"]}
 
+            if task.status not in ['pending', 'downloading', 'paused']:
+                # 已完成、失败或已取消的任务无需再取消
+                return {"status": "warning", "message": "Task not active or already cancelled"}
+
+            await download_queue.cancel_task(task_id)
+            await db.execute(
+                update(DownloadTask)
+                .where(DownloadTask.task_id == task_id,
+                       DownloadTask.status.in_(('pending', 'downloading', 'paused')))
+                .values(status='cancelled', error_message='用户取消下载', completed_at=datetime.now())
+            )
+            await db.commit()
+
+        return {"status": "success", "message": "Task cancelled"}
+
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error cancelling task: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -548,6 +611,8 @@ async def pause_task(task_id: str):
             if not task:
                 raise HTTPException(status_code=404, detail="Task not found")
 
+            if channels.is_channel_task(task) and task_id not in download_queue.task_info:
+                raise HTTPException(status_code=409, detail="视频号任务暂不支持暂停，请使用取消")
             if task.status not in ['pending', 'downloading']:
                 raise HTTPException(status_code=400, detail=f"Cannot pause task with status: {task.status}")
 
@@ -608,6 +673,8 @@ async def resume_task(task_id: str):
             if not task:
                 raise HTTPException(status_code=404, detail="Task not found")
 
+            if channels.is_channel_task(task) and task_id not in download_queue.task_info:
+                raise HTTPException(status_code=409, detail="请在视频号页面重新下载")
             if task.status != 'paused':
                 raise HTTPException(status_code=400, detail=f"Cannot resume task with status: {task.status}")
 
@@ -657,22 +724,26 @@ async def get_tasks(
     获取所有下载任务
     """
     try:
-        query = select(DownloadTask).order_by(desc(DownloadTask.created_at))
+        query = select(DownloadTask)
 
         # 筛选状态
         if status:
             query = query.where(DownloadTask.status == status)
 
         # 分页
-        query = query.limit(limit).offset(offset)
+        total = await db.scalar(select(func.count()).select_from(query.subquery()))
+        query = query.order_by(desc(DownloadTask.created_at), desc(DownloadTask.id)).limit(limit).offset(offset)
 
         result = await db.execute(query)
         tasks = result.scalars().all()
 
         return {
             "status": "success",
-            "tasks": [task.to_dict() for task in tasks],
-            "total": len(tasks)
+            "tasks": [
+                {**task.to_dict(), "can_pause": task.task_id in download_queue.task_info or not channels.is_channel_task(task)}
+                for task in tasks
+            ],
+            "total": total
         }
     except Exception as e:
         logger.error(f"Error getting tasks: {e}")
@@ -727,6 +798,15 @@ async def delete_task(
         if not task:
             raise HTTPException(status_code=404, detail="Task not found")
 
+        # 先停止仍在排队或下载中的任务，避免后台继续下载已删除的任务
+        if channels.is_channel_task(task) and task_id not in download_queue.task_info:
+            await channels.stop_channel_task(task_id)
+            # 关闭历史时，取消操作可能已清除该记录。
+            if await db.scalar(select(DownloadTask.id).where(DownloadTask.task_id == task_id)) is None:
+                return {"status": "success", "message": "Task deleted", "file_deleted": False}
+        elif task.status in ['pending', 'downloading', 'paused']:
+            await download_queue.cancel_task(task_id)
+
         file_deleted = False
         file_path = None
 
@@ -779,6 +859,17 @@ async def get_queue_status():
         logger.error(f"Error getting queue status: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
+async def apply_queue_limit(max_concurrent: int):
+    previous = download_queue.max_concurrent
+    if previous == max_concurrent:
+        return
+    await download_queue.update_max_concurrent(max_concurrent)
+    if max_concurrent > previous:
+        task = asyncio.create_task(_process_queue())
+        task.add_done_callback(_handle_task_exception)
+
+
+
 @router.post("/queue/config")
 async def update_queue_config(max_concurrent: int):
     """
@@ -791,12 +882,9 @@ async def update_queue_config(max_concurrent: int):
         if max_concurrent < 1 or max_concurrent > 10:
             raise HTTPException(status_code=400, detail="max_concurrent must be between 1 and 10")
 
-        # 更新队列配置
-        await download_queue.update_max_concurrent(max_concurrent)
-
-        # 同时更新配置文件
         config = get_config_manager()
         config.set('download.max_concurrent', max_concurrent)
+        await apply_queue_limit(max_concurrent)
 
         logger.info(f"Queue max_concurrent updated to {max_concurrent}")
 

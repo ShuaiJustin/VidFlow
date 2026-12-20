@@ -30,7 +30,7 @@ if os.path.exists(inject_script_path):
     print(f"Packaged inject script: {inject_script_path}")
 else:
     print(f"Warning: inject_script.js not found: {inject_script_path}")
-datas = []
+datas = [(os.path.join(os.path.dirname(os.path.abspath(SPEC)), '..', 'package.json'), '.')]
 datas += inject_script_datas
 certifi_datas = collect_data_files('certifi', includes=['cacert.pem'])
 if not certifi_datas:

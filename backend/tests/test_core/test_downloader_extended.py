@@ -25,7 +25,7 @@ class TestDownloaderExtended:
     def test_output_directory_path(self, downloader):
         """测试输出目录路径"""
         assert isinstance(downloader.output_dir, Path)
-        assert downloader.output_dir.name == "downloads"
+        assert downloader.output_dir.name == "VidFlow"  # 系统下载目录下的 VidFlow 文件夹
 
     def test_validate_url_none(self):
         """测试验证None URL"""

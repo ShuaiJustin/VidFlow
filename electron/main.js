@@ -5,7 +5,7 @@ const fs = require('fs');
 const http = require('http');
 const crypto = require('crypto');
 const { CustomUpdater } = require('./updater-custom');
-const { confirmHealthyUpdate } = require('./updater-health');
+const { confirmHealthyUpdate, isHealthyBackendResponse } = require('./updater-health');
 const { removeBackendPortFileAtPath } = require('./backend-port-file');
 const { loadTrayIcon } = require('./desktop-icons');
 
@@ -217,20 +217,7 @@ function checkBackendHealth(port, timeoutMs = 2000) {
           body += chunk.toString('utf8');
         });
         res.on('end', () => {
-          if (res.statusCode !== 200) {
-            resolve(false);
-            return;
-          }
-          if (!body) {
-            resolve(true);
-            return;
-          }
-          try {
-            const parsed = JSON.parse(body);
-            resolve(parsed.status === 'healthy' || parsed.backend === 'ready');
-          } catch (error) {
-            resolve(true);
-          }
+          resolve(isHealthyBackendResponse(res.statusCode, body));
         });
       }
     );
@@ -1262,14 +1249,19 @@ function createTray() {
         click: async () => {
           try {
             const { shell } = require('electron');
-            const downloadPath = path.join(app.getPath('downloads'), 'VidFlow');
-            // 确保目录存在
-            if (!fs.existsSync(downloadPath)) {
-              fs.mkdirSync(downloadPath, { recursive: true });
-            }
-            await shell.openPath(downloadPath);
+            const configPath = getConfigFilePath();
+            const configured = fs.existsSync(configPath)
+              ? JSON.parse(fs.readFileSync(configPath, 'utf8'))?.download?.default_path
+              : null;
+            const downloadPath = typeof configured === 'string' && path.isAbsolute(configured)
+              ? configured : path.join(app.getPath('downloads'), 'VidFlow');
+            fs.mkdirSync(downloadPath, { recursive: true });
+            if (!fs.statSync(downloadPath).isDirectory()) throw new Error('下载路径不是目录');
+            const error = await shell.openPath(downloadPath);
+            if (error) throw new Error(error);
           } catch (err) {
             console.error('Failed to open download folder:', err);
+            dialog.showErrorBox('无法打开下载目录', '请在系统设置中检查下载路径和文件夹权限。');
           }
         }
       },
@@ -1818,10 +1810,9 @@ ipcMain.handle('show-notification', async (event, options) => {
 
     // 点击通知时聚焦窗口
     notification.on('click', () => {
-      if (mainWindow) {
-        if (mainWindow.isMinimized()) {
-          mainWindow.restore();
-        }
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        if (!mainWindow.isVisible()) mainWindow.show();
         mainWindow.focus();
       }
     });
@@ -1859,6 +1850,11 @@ ipcMain.handle('window-close', () => {
 // 更新相关 IPC 处理器
 
 // 手动检查更新
+// Startup checks can finish before React has subscribed, especially on a cold start.
+ipcMain.handle('custom-update-ready', (event) => {
+  if (event.sender === mainWindow?.webContents) updater?.notifyAvailable();
+});
+
 ipcMain.handle('custom-update-check', async () => {
   try {
     if (!updater) {
@@ -1910,7 +1906,7 @@ ipcMain.handle('custom-update-install', async () => {
     const result = await updater.quitAndInstall();
     return { success: true, ...result };
   } catch (error) {
-    return { success: false, error: error.message };
+    return { success: false, requiresDownload: error.requiresDownload === true, error: error.message };
   }
 });
 

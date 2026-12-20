@@ -1,7 +1,8 @@
 """
 数据库备份管理器
 """
-import shutil
+import sqlite3
+from contextlib import closing
 import asyncio
 from datetime import datetime
 from pathlib import Path
@@ -9,6 +10,18 @@ from typing import List
 import logging
 
 logger = logging.getLogger(__name__)
+
+
+def _snapshot(source: Path, destination: Path) -> None:
+    # SQLite 的在线备份会读取 WAL 中已提交、尚未写回主文件的事务。
+    with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)) as src:
+        with closing(sqlite3.connect(destination)) as dst:
+            if not src.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone():
+                raise ValueError("Cannot restore or back up an empty database")
+            src.backup(dst)
+            if 'save_history' in {row[1] for row in dst.execute('PRAGMA table_info(download_tasks)')}:
+                dst.execute('DELETE FROM download_tasks WHERE save_history = 0')
+                dst.commit()
 
 
 class BackupManager:
@@ -40,12 +53,16 @@ class BackupManager:
                 return None
 
             # 生成备份文件名（带时间戳）
-            timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+            timestamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
             backup_name = f"database_backup_{timestamp}.db"
             backup_path = self.backup_dir / backup_name
 
-            # 复制数据库文件
-            shutil.copy2(self.db_path, backup_path)
+            temporary = backup_path.with_suffix(".tmp")
+            try:
+                _snapshot(self.db_path, temporary)
+                temporary.replace(backup_path)
+            finally:
+                temporary.unlink(missing_ok=True)
             logger.info(f"Database backup created: {backup_path}")
 
             # 清理旧备份（保留最近10个）
@@ -127,12 +144,12 @@ class BackupManager:
 
             # 在恢复前创建当前数据库的备份
             if self.db_path.exists():
-                emergency_backup = self.db_path.parent / f"database_emergency_{datetime.now().strftime('%Y%m%d_%H%M%S')}.db"
-                shutil.copy2(self.db_path, emergency_backup)
+                emergency_backup = self.db_path.parent / f"database_emergency_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.db"
+                _snapshot(self.db_path, emergency_backup)
                 logger.info(f"Created emergency backup before restore: {emergency_backup}")
 
             # 恢复备份
-            shutil.copy2(backup_path, self.db_path)
+            _snapshot(backup_path, self.db_path)
             logger.info(f"Database restored from backup: {backup_name}")
 
             return True
@@ -160,7 +177,7 @@ async def schedule_backup_task(db_path: Path, backup_dir: Path, interval_hours: 
             await asyncio.sleep(interval_hours * 3600)
 
             # 执行备份
-            backup_path = backup_manager.create_backup()
+            backup_path = await asyncio.to_thread(backup_manager.create_backup)
             if backup_path:
                 logger.info(f"Scheduled backup completed: {backup_path}")
             else:

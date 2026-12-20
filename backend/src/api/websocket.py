@@ -7,7 +7,7 @@ from typing import Set
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from datetime import datetime
 import logging
-from pydantic import BaseModel, validator
+from pydantic import BaseModel, field_validator
 
 logger = logging.getLogger(__name__)
 
@@ -110,7 +110,8 @@ class WebSocketMessage(BaseModel):
     type: str
     data: dict = {}
 
-    @validator("type")
+    @field_validator("type")
+    @classmethod
     def validate_type(cls, v: str) -> str:
         allowed_types = {"ping", "subscribe", "unsubscribe"}
         if v not in allowed_types:

@@ -54,7 +54,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          gh api --method POST "repos/$GITHUB_REPOSITORY/releases/generate-notes" -f tag_name="$RELEASE_TAG" --jq .body > release-notes.md
+          notes="Docs/releases/$RELEASE_TAG.md"
+          if [ -s "$notes" ]; then
+            cp "$notes" release-notes.md
+          else
+            gh api --method POST "repos/$GITHUB_REPOSITORY/releases/generate-notes" -f tag_name="$RELEASE_TAG" --jq .body > release-notes.md
+          fi
       - uses: actions/upload-artifact@v6
         with:
           name: release-notes

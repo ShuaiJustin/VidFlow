@@ -6,6 +6,8 @@ interface InstallProgress {
     progress: number;
     message: string;
     installing: boolean;
+    failed?: boolean;
+    replayed?: boolean;
   };
 }
 
@@ -21,7 +23,6 @@ const InstallProgressContext = createContext<InstallProgressContextType | undefi
 export function InstallProgressProvider({ children }: { children: ReactNode }) {
   const [installProgress, setInstallProgress] = useState<InstallProgress>({});
   const isMountedRef = useRef(true);
-  const lastProgressRef = useRef<{ [key: string]: number }>({});
 
   // WebSocket 连接（共享通道）
   useEffect(() => {
@@ -30,64 +31,27 @@ export function InstallProgressProvider({ children }: { children: ReactNode }) {
     const unsubscribe = subscribeSharedWebSocket((data) => {
       if (!isMountedRef.current) return;
 
-      if (data?.type === 'tool_install_progress') {
-        const toolId = data.tool_id;
-        const currentProgress = data.progress;
-        const lastProgress = lastProgressRef.current[toolId];
-
-        // 只在进度实际变化时打印日志(避免日志爆炸)
-        if (lastProgress !== currentProgress) {
-          console.log('[InstallProgressContext] Progress update:', {
-            tool_id: toolId,
-            progress: currentProgress,
-            message: data.message
-          });
-          lastProgressRef.current[toolId] = currentProgress;
-        }
-
-        setInstallProgress(prev => ({
-          ...prev,
-          [toolId]: {
-            progress: currentProgress,
-            message: data.message,
-            installing: currentProgress < 100
-          }
-        }));
-
-        // 安装完成后清理进度
-        if (currentProgress === 100) {
-          setTimeout(() => {
-            setInstallProgress(prev => {
-              const newProgress = { ...prev };
-              delete newProgress[toolId];
-              return newProgress;
-            });
-            // 清理进度记录
-            delete lastProgressRef.current[toolId];
-          }, 3000);
-        }
-      }
-
-      if (data?.type === 'tool_install_error') {
-        console.log('[InstallProgressContext] Install error:', {
-          tool_id: data.tool_id,
-          error: data.error
-        });
-
-        setInstallProgress(prev => ({
-          ...prev,
-          [data.tool_id]: {
-            progress: 100,
-            message: data.error || '安装失败',
-            installing: false
-          }
-        }));
-
+      const failed = data?.type === 'tool_install_error';
+      if (!failed && data?.type !== 'tool_install_progress') return;
+      const toolId = data.tool_id;
+      const progress = failed ? 100 : data.progress;
+      const entry = {
+        progress,
+        failed,
+        replayed: Boolean(data.replayed),
+        message: failed ? (data.error || '安装失败') : data.message,
+        installing: progress < 100,
+      };
+      setInstallProgress(prev => ({ ...prev, [toolId]: entry }));
+      if (!entry.installing) {
         setTimeout(() => {
+          if (!isMountedRef.current) return;
           setInstallProgress(prev => {
-            const newProgress = { ...prev };
-            delete newProgress[data.tool_id];
-            return newProgress;
+            // 新一次操作已经开始时，旧的清理定时器不应抹掉新进度。
+            if (prev[toolId] !== entry) return prev;
+            const next = { ...prev };
+            delete next[toolId];
+            return next;
           });
         }, 3000);
       }

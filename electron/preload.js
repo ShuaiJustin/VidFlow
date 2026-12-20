@@ -17,6 +17,7 @@ const VALID_INVOKE_CHANNELS = [
   'window-maximize',
   'window-close',
   'custom-update-check',
+  'custom-update-ready',
   'custom-update-download',
   'custom-update-install',
   'custom-update-clean',

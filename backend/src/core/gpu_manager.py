@@ -389,7 +389,6 @@ class GPUManager:
                             await progress_callback(current_progress, "安装 PyTorch...")
 
             async def heartbeat():
-                nonlocal last_output_time
                 start_time = loop.time()
                 download_started = False
                 while process.returncode is None:

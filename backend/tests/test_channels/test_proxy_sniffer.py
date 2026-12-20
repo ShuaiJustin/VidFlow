@@ -13,6 +13,7 @@ import brotli
 import shutil
 import subprocess
 import textwrap
+from html.parser import HTMLParser
 from hypothesis import given, strategies as st, settings
 from datetime import datetime, timedelta
 from unittest.mock import Mock, patch, MagicMock
@@ -1051,7 +1052,15 @@ class TestVideoSnifferAddon:
         assert "Content-Security-Policy" not in injected_html
         assert 'data-vidflow-injected="inline"' in injected_html
         assert "window.__vidflow_injected__" in injected_html
-        assert CHANNELS_INJECT_SCRIPT_PATH not in injected_html
+        # 脚本文本中也可能出现资源路径，只检查文档实际引用的外部脚本。
+        class ScriptSources(HTMLParser):
+            def handle_starttag(self, tag, attrs):
+                if tag == "script":
+                    assert CHANNELS_INJECT_SCRIPT_PATH not in (dict(attrs).get("src") or "")
+
+        parser = ScriptSources()
+        parser.feed(injected_html)
+        parser.close()
         runtime = sniffer.get_runtime_statistics()
         assert runtime["channels_page_injection_kind"] == "html"
         assert runtime["channels_page_injection_url"] == "https://channels.weixin.qq.com/web/pages/home"
@@ -1135,6 +1144,21 @@ class TestVideoSnifferAddon:
         assert cache_keys
         for cache_key in cache_keys:
             assert addon._metadata_cache[cache_key].thumbnail == image_url
+
+    @pytest.mark.parametrize("host, status", [
+        ("finder.video.qq.com.example.org", 200),
+        ("finder.video.qq.com", 404),
+    ])
+    def test_invalid_image_response_never_updates_thumbnail(self, sniffer, host, status):
+        addon = VideoSnifferAddon(sniffer)
+        flow = MagicMock()
+        flow.request.method = "GET"
+        flow.request.pretty_url = f"https://{host}/251/20350/stodownload?m=thumb-cache-key&picformat=200"
+        flow.response.status_code = status
+        flow.response.headers = {"Content-Type": "image/webp"}
+        addon.response(flow)
+        assert not addon._metadata_cache
+        assert not sniffer.get_detected_videos()
 
     def test_maybe_recycle_wechat_renderer_is_deferred_when_redirect_daemon_is_unstable(self, sniffer):
         sniffer.transparent_mode = True

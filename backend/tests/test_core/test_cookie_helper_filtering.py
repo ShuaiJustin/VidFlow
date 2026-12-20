@@ -207,6 +207,8 @@ class TestManagedBrowserSessionStatus:
     def test_status_includes_active_browser_for_session_recovery(self):
         """The UI needs the original browser when restoring a managed session."""
         helper = CookieBrowserManager()
+        from types import SimpleNamespace
+        helper.cdp_session = SimpleNamespace(is_alive=lambda: True)
         helper.is_running = True
         helper.current_platform = 'xinpianchang'
         helper.current_browser = 'chrome'

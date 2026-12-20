@@ -54,10 +54,9 @@ BASE_DIR = _resolve_base_dir()
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
-from src.core.config_manager import get_config_manager
+from src.core.config_manager import DATA_DIR, get_config_manager
 from src.core.logging_config import DEFAULT_LOG_FORMAT, normalize_log_format
 
-DATA_DIR = BASE_DIR / "data"
 LOGS_DIR = DATA_DIR / "logs"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 LOGS_DIR.mkdir(parents=True, exist_ok=True)
@@ -156,7 +155,7 @@ async def cleanup_stale_tasks() -> None:
         task_specs = [
             (SubtitleTask, ["pending", "processing"], "error"),
             (BurnSubtitleTask, ["pending", "burning"], "error"),
-            (DownloadTask, ["pending", "downloading"], "error_message"),
+            (DownloadTask, ["pending", "downloading", "decrypting"], "error_message"),
         ]
         total_cleaned = 0
 
@@ -179,6 +178,7 @@ async def cleanup_stale_tasks() -> None:
             logger.info("Cleaned up %s stale tasks", total_cleaned)
     except Exception:
         logger.exception("Failed to clean up stale tasks")
+        raise
 
 
 async def stop_all_active_tasks() -> None:
@@ -192,7 +192,7 @@ async def stop_all_active_tasks() -> None:
         task_specs = [
             (SubtitleTask, ["pending", "processing"], "error"),
             (BurnSubtitleTask, ["pending", "burning"], "error"),
-            (DownloadTask, ["pending", "downloading"], "error_message"),
+            (DownloadTask, ["pending", "downloading", "decrypting"], "error_message"),
         ]
 
         async with AsyncSessionLocal() as session:
@@ -216,16 +216,9 @@ async def lifespan(app: FastAPI):
 
     from src.models import init_database
 
-    db_init_task = asyncio.create_task(init_database())
-
-    async def cleanup_after_db_init() -> None:
-        try:
-            await db_init_task
-            await cleanup_stale_tasks()
-        except Exception:
-            logger.exception("Background database initialization failed")
-
-    asyncio.create_task(cleanup_after_db_init())
+    # 就绪前完成建表和清理，避免后台清理误伤刚提交的任务。
+    await init_database()
+    await cleanup_stale_tasks()
 
     try:
         from src.core.tool_manager import initialize_tools
@@ -268,14 +261,6 @@ async def lifespan(app: FastAPI):
     startup_duration = time.time() - startup_start_time
     logger.info("Backend startup completed in %.3fs", startup_duration)
 
-    try:
-        await asyncio.wait_for(db_init_task, timeout=5.0)
-        logger.info("Database initialized successfully")
-    except asyncio.TimeoutError:
-        logger.warning("Database initialization still in progress")
-    except Exception:
-        logger.exception("Database initialization failed")
-
     yield
 
     await stop_all_active_tasks()
@@ -297,10 +282,15 @@ async def lifespan(app: FastAPI):
     logger.info("Application shutdown")
 
 
+def _app_version() -> str:
+    root = Path(sys._MEIPASS) if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[2]
+    return json.loads((root / "package.json").read_text(encoding="utf-8"))["version"]
+
+
 app = FastAPI(
     title="VidFlow API",
     description="VidFlow backend API",
-    version="1.0.0",
+    version=_app_version(),
     lifespan=lifespan,
 )
 
@@ -391,6 +381,17 @@ async def root():
 
 @app.get("/health")
 async def health_check():
+    from sqlalchemy import text
+    from src.models.database import engine
+    try:
+        async with engine.connect() as conn:
+            await conn.execute(text(
+                "SELECT d.save_history, s.cancelled, b.cancelled FROM download_tasks d, "
+                "subtitle_tasks s, burn_subtitle_tasks b LIMIT 0"
+            ))
+    except Exception:
+        logger.exception("Database readiness check failed")
+        return JSONResponse(status_code=503, content={"status": "unhealthy", "backend": "unavailable"})
     return {
         "status": "healthy",
         "backend": "ready",

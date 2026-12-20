@@ -4,17 +4,13 @@
 """
 import asyncio
 import logging
-import os
-import re
-import json
 import sys
 from typing import Dict, Any, Optional, Callable
 from datetime import datetime
 from pathlib import Path
-import httpx
 
 from src.core.cookie_storage import cookiefile_for_ytdlp
-from .base_downloader import BaseDownloader
+from .base_downloader import BaseDownloader, detect_platform
 from .douyin_downloader import check_playwright_available, auto_install_playwright
 
 logger = logging.getLogger(__name__)
@@ -30,8 +26,7 @@ class IqiyiDownloader(BaseDownloader):
     @staticmethod
     def supports_url(url: str) -> bool:
         """检查是否支持该URL"""
-        url_lower = url.lower()
-        return 'iqiyi.com' in url_lower
+        return detect_platform(url) == 'iqiyi'
 
     async def get_video_info(self, url: str) -> Dict[str, Any]:
         """获取爱奇艺视频信息"""
@@ -131,7 +126,6 @@ class IqiyiDownloader(BaseDownloader):
 
             # 监听网络请求，捕获视频流 URL
             async def handle_response(response):
-                nonlocal video_urls
                 url_lower = response.url.lower()
                 # 爱奇艺视频流 URL 特征
                 if any(pattern in url_lower for pattern in ['.m3u8', '.mp4', 'cache.video.iqiyi.com', 'data.video.iqiyi.com']):
@@ -342,64 +336,13 @@ class IqiyiDownloader(BaseDownloader):
             if '.m3u8' in video_url.lower():
                 raise Exception("该视频使用 HLS 流媒体格式，暂不支持直接下载。建议使用其他工具下载 m3u8 视频。")
 
-            # 构建文件名
-            safe_title = self._sanitize_filename(info['title'])
-            timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-            output_filename = f"{safe_title}_{timestamp}.mp4"
-            actual_output_path = output_path or str(self.output_dir)
-            full_output_path = Path(actual_output_path) / output_filename
-
-            full_output_path.parent.mkdir(parents=True, exist_ok=True)
-
-            logger.info(f"[IqiyiDownloader] Downloading video to: {full_output_path}")
-
             headers = {
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
                 'Referer': 'https://www.iqiyi.com/',
             }
-
-            async with httpx.AsyncClient(headers=headers, follow_redirects=True, timeout=300) as client:
-                async with client.stream('GET', video_url) as response:
-                    total_size = int(response.headers.get('content-length', 0))
-                    downloaded = 0
-                    start_time = datetime.now()
-                    last_downloaded = 0
-                    last_time = start_time
-
-                    with open(full_output_path, 'wb') as f:
-                        async for chunk in response.aiter_bytes(chunk_size=8192):
-                            f.write(chunk)
-                            downloaded += len(chunk)
-
-                            if progress_callback and total_size > 0:
-                                current_time = datetime.now()
-                                time_diff = (current_time - last_time).total_seconds()
-
-                                # 计算速度（每0.5秒更新一次）
-                                if time_diff >= 0.5:
-                                    bytes_diff = downloaded - last_downloaded
-                                    speed = bytes_diff / time_diff if time_diff > 0 else 0
-                                    last_downloaded = downloaded
-                                    last_time = current_time
-                                else:
-                                    speed = 0
-
-                                # 计算 ETA
-                                remaining = total_size - downloaded
-                                eta = int(remaining / speed) if speed > 0 else 0
-
-                                percentage = (downloaded / total_size) * 100
-                                await progress_callback({
-                                    'task_id': task_id,
-                                    'status': 'downloading',
-                                    'progress': round(percentage, 2),
-                                    'downloaded': downloaded,
-                                    'total': total_size,
-                                    'speed': speed,
-                                    'eta': eta,
-                                })
-
-            logger.info(f"[IqiyiDownloader] Download completed: {full_output_path}")
+            full_output_path = await self._download_direct(
+                video_url, info['title'], output_path, format_id, headers, progress_callback, task_id,
+            )
 
             if progress_callback:
                 await progress_callback({

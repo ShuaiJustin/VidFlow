@@ -91,7 +91,7 @@ interface ElectronAPI {
   off: (channel: string, callback: (...args: any[]) => void) => void;
   checkForUpdates: () => Promise<{ success: boolean; data?: UpdateInfo; error?: string }>;
   downloadUpdate: () => Promise<{ success: boolean; cancelled?: boolean; type?: 'delta' | 'full'; error?: string }>;
-  installUpdate: () => Promise<{ success: boolean; manualInstall?: boolean; error?: string }>;
+  installUpdate: () => Promise<{ success: boolean; requiresDownload?: boolean; manualInstall?: boolean; error?: string }>;
   cancelUpdateDownload: () => Promise<{ success: boolean; cancelled?: boolean; error?: string }>;
   cleanUpdateFiles: () => Promise<{ success: boolean; message?: string; count?: number; size?: number; error?: string }>;
 

@@ -15,6 +15,7 @@ class WebSocketManager:
     def __init__(self):
         # 存储所有活跃的 WebSocket 连接
         self.active_connections: Set[WebSocket] = set()
+        self._tool_events: Dict[str, Tuple[float, dict]] = {}
         # 消息节流：记录最近发送的消息和时间戳
         # key: message_key, value: (timestamp, last_logged_timestamp)
         self._last_broadcast: Dict[str, Tuple[float, float]] = {}
@@ -65,6 +66,11 @@ class WebSocketManager:
         """接受新的 WebSocket 连接"""
         await websocket.accept()
         self.active_connections.add(websocket)
+        # 重新连接时恢复后台操作。仅短暂保留结束事件，避免长期重复通知。
+        for timestamp, event in list(self._tool_events.values()):
+            finished = event.get("progress") == 100 or event["type"] == "tool_install_error"
+            if not finished or time.monotonic() - timestamp < 60:
+                await self.send_personal_message({**event, "replayed": True}, websocket)
         logger.info(f"WebSocket connected. Total connections: {len(self.active_connections)}")
 
     async def disconnect(self, websocket: WebSocket):
@@ -97,6 +103,11 @@ class WebSocketManager:
 
         # 生成消息的唯一键（用于节流）
         message_type = message.get("type", "unknown")
+        if message_type in ("tool_install_progress", "tool_install_error"):
+            if message.get("tool_id") in ("ai-tools", "ai-tools-uninstall", "gpu", "playwright"):
+                self._tool_events[message["tool_id"]] = (time.monotonic(), message.copy())
+            if message_type == "tool_install_error" or message.get("progress") in (0, 100):
+                skip_throttle = True
         if message_type == "tool_install_progress":
             # 工具进度消息：按 tool_id + progress 分组
             tool_id = message.get("tool_id", "")
@@ -140,7 +151,7 @@ class WebSocketManager:
 
         # 广播消息
         disconnected = set()
-        for connection in self.active_connections:
+        for connection in tuple(self.active_connections):
             try:
                 await connection.send_json(message)
             except Exception as e:

@@ -59,11 +59,10 @@ def get_cookie_base_dir() -> Path:
             base_dir = Path.home() / 'Library' / 'Application Support' / 'VidFlow'
         else:
             base_dir = Path.home() / '.vidflow'
+        cookie_dir = base_dir / "data" / "cookies"
     else:
-        # 开发环境，使用源码目录
-        base_dir = Path(__file__).parent.parent.parent.parent
-
-    cookie_dir = base_dir / "data" / "cookies"
+        from src.core.config_manager import DATA_DIR
+        cookie_dir = DATA_DIR / "cookies"
     cookie_dir.mkdir(parents=True, exist_ok=True)
     return cookie_dir
 

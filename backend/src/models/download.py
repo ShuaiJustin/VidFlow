@@ -1,7 +1,7 @@
 """
 下载任务数据模型
 """
-from sqlalchemy import Column, Integer, String, DateTime, Float, Text
+from sqlalchemy import Boolean, Column, Integer, String, DateTime, Float, Text
 from sqlalchemy.sql import func
 from datetime import datetime
 from .database import Base
@@ -20,6 +20,8 @@ class DownloadTask(Base):
     platform = Column(String(50), nullable=True)
     thumbnail = Column(String(500), nullable=True)
     duration = Column(Integer, nullable=True)  # 秒
+
+    save_history = Column(Boolean, nullable=False, default=True, server_default='1')
 
     # 下载配置
     quality = Column(String(50), default="best")

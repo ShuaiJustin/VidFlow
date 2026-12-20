@@ -1,6 +1,8 @@
 """
 配置管理 API 测试
 """
+import sys
+
 import pytest
 from httpx import AsyncClient
 from src.core.config_manager import get_config_manager
@@ -281,7 +283,7 @@ class TestConfigAPIAdvanced:
 
     async def test_config_validation(self, client: AsyncClient):
         """测试配置验证"""
-        # 尝试设置无效的配置类型（应该被接受，因为没有类型检查）
+        previous = get_config_manager().get("download.max_concurrent")
         response = await client.post(
             "/api/v1/config/set",
             json={
@@ -290,8 +292,83 @@ class TestConfigAPIAdvanced:
             }
         )
 
-        # API 目前会接受任何值
+        assert response.status_code == 422
+        assert get_config_manager().get("download.max_concurrent") == previous
+
+    @pytest.mark.parametrize("patch", [
+        {"download": {"max_concurrent": n}} for n in (0, 11, True, 1.5, "5")
+    ] + [
+        {"download": {"default_path": "  "}},
+        {"download": {"default_path": "relative-dir"}},
+        {"download": {"default_format": "unsupported"}},
+        {"app": {"theme": "unknown"}},
+        {"advanced": {"notifications": "false"}},
+        {"download": None},
+    ])
+    async def test_invalid_settings_do_not_change_disk(self, client, patch):
+        manager = get_config_manager()
+        before = manager.config_file.read_bytes()
+        response = await client.post("/api/v1/config/update", json={"updates": patch})
+        assert response.status_code == 422
+        assert manager.config_file.read_bytes() == before
+
+    async def test_save_and_reset_apply_to_running_queue(self, client):
+        from src.api.downloads import download_queue
+        from src.core.config_manager import ConfigManager
+
+        response = await client.post("/api/v1/config/update", json={"updates": {"download": {"max_concurrent": 8}}})
         assert response.status_code == 200
+        assert download_queue.max_concurrent == 8
+        assert ConfigManager(get_config_manager().config_file).get("download.max_concurrent") == 8
+        assert (await client.post("/api/v1/config/reset")).status_code == 200
+        assert download_queue.max_concurrent == 3
+
+    async def test_download_defaults_and_m4a(self, client, tmp_path):
+        from src.api.downloads import DownloadRequest
+        from src.core.downloaders.base_downloader import BaseDownloader
+
+        get_config_manager().update({"download": {
+            "default_quality": "360p", "default_format": "mkv", "default_path": str(tmp_path),
+        }})
+        assert (await client.get("/api/v1/system/downloads-path")).json()["path"] == str(tmp_path)
+        request = DownloadRequest(url="https://example.org/test")
+        assert (request.quality, request.format_id, request.output_path) == ("360p", "mkv", str(tmp_path))
+        audio = DownloadRequest(url=request.url, quality="1080p", format_id="m4a")
+        assert (audio.quality, audio.format_id) == ("audio", "m4a")
+        opts = {"outtmpl": "media.%(ext)s"}
+        BaseDownloader._configure_output(opts, "m4a")
+        assert opts["postprocessors"][0]["preferredcodec"] == "m4a"
+
+    async def test_download_directory_cannot_be_inside_a_file(self, client, tmp_path):
+        file = tmp_path / "file"
+        file.write_text("preserve")
+        before = get_config_manager().config_file.read_bytes()
+        response = await client.post("/api/v1/config/set", json={
+            "key": "download.default_path", "value": str(file / "media"),
+        })
+        assert response.status_code == 422
+        assert get_config_manager().config_file.read_bytes() == before
+        assert file.read_text() == "preserve"
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows path rules")
+    @pytest.mark.parametrize("name", ["bad?path", "LPT1", "bad:folder", "trailing."])
+    async def test_invalid_windows_download_directory(self, client, tmp_path, name):
+        response = await client.post("/api/v1/config/set", json={
+            "key": "download.default_path", "value": str(tmp_path / name),
+        })
+        assert response.status_code == 422
+
+    @pytest.mark.parametrize("options, expected", [
+        ({"quality": "720p"}, ("720p", "mp4")),
+        ({"format_id": "mkv"}, ("best", "mkv")),
+        ({}, ("audio", "m4a")),
+    ])
+    async def test_explicit_video_overrides_audio_default(self, options, expected):
+        from src.api.downloads import DownloadRequest
+
+        get_config_manager().update({"download": {"default_format": "m4a", "default_quality": "audio"}})
+        request = DownloadRequest(url="https://example.org/video", **options)
+        assert (request.quality, request.format_id) == expected
 
     async def test_get_nested_config_structure(self, client: AsyncClient):
         """测试获取嵌套配置结构"""

@@ -5,7 +5,7 @@ VidFlow 核心功能综合测试
 import pytest
 import asyncio
 from pathlib import Path
-from unittest.mock import Mock, AsyncMock, patch, MagicMock
+from unittest.mock import AsyncMock, patch, MagicMock
 
 
 @pytest.mark.core
@@ -119,19 +119,18 @@ class TestWebSocketManager:
         # 创建模拟WebSocket
         mock_ws = AsyncMock()
 
-        if hasattr(ws_manager, 'connect'):
-            await ws_manager.connect(mock_ws)
-            # 验证连接被添加
-            connections = getattr(ws_manager, 'connections', getattr(ws_manager, 'active_connections', []))
-            # 根据实际实现验证
+        await ws_manager.connect(mock_ws)
+        mock_ws.accept.assert_awaited_once()
+        assert mock_ws in ws_manager.active_connections
 
-    def test_disconnect_websocket(self, ws_manager):
-        """测试WebSocket断开"""
-        mock_ws = Mock()
-
-        # disconnect 是同步方法，不是异步的
-        ws_manager.disconnect(mock_ws)
-        # 验证连接被移除
+    @pytest.mark.asyncio
+    async def test_disconnect_websocket(self, ws_manager):
+        """断开连接后移除注册并关闭通道"""
+        mock_ws = AsyncMock()
+        await ws_manager.connect(mock_ws)
+        assert mock_ws in ws_manager.active_connections
+        await ws_manager.disconnect(mock_ws)
+        mock_ws.close.assert_awaited_once()
         assert mock_ws not in ws_manager.active_connections
 
     @pytest.mark.asyncio

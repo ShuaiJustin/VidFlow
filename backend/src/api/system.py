@@ -8,7 +8,6 @@ import shutil
 import subprocess
 import logging
 import asyncio
-import json
 from datetime import datetime, timedelta
 from pathlib import Path
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect, Depends, BackgroundTasks, Body, Response, Request
@@ -16,7 +15,7 @@ from pydantic import BaseModel
 from typing import Dict, Any, List, Optional
 from sqlalchemy.ext.asyncio import AsyncSession
 from src.models.database import get_session
-from src.core.cookie_storage import read_cookie_file, write_cookie_file, validate_netscape_cookie_format, clean_cookie_content
+from src.core.cookie_storage import read_cookie_file, write_cookie_file, validate_netscape_cookie_format
 
 logger = logging.getLogger(__name__)
 
@@ -283,6 +282,8 @@ class ToolStatus(BaseModel):
     compatible: Optional[bool] = True
     incompatible_reason: Optional[str] = None
     bundled: bool = False  # 是否为应用内置工具
+    can_restore: bool = False
+    engine_version: Optional[str] = None
     updating: bool = False  # 是否正在更新
 
 class SystemInfo(BaseModel):
@@ -479,9 +480,9 @@ async def _get_tool_version(tool_path: str, version_arg: str, parse_fn=None, tim
     return None
 
 @router.get("/tools/status", response_model=List[ToolStatus])
-async def check_tools_status():
+async def check_tools_status(force_refresh: bool = False):
     """检查工具安装状态"""
-    from src.core.tool_manager import BUNDLED_BIN_DIR, get_tool_manager
+    from src.core.tool_manager import BIN_DIR, BUNDLED_BIN_DIR, get_tool_manager
     import asyncio
 
     tools = []
@@ -490,6 +491,11 @@ async def check_tools_status():
     # 获取工具路径
     ffmpeg_path = tool_mgr.get_ffmpeg_path() or shutil.which("ffmpeg")
     ytdlp_path = tool_mgr.get_ytdlp_path() or shutil.which("yt-dlp")
+
+    if force_refresh:
+        for path in (ffmpeg_path, ytdlp_path):
+            if path:
+                _version_cache.pop(str(path), None)
 
     # 检查内置版本
     def is_bundled(tool_path):
@@ -503,6 +509,9 @@ async def check_tools_status():
 
     ffmpeg_bundled = is_bundled(ffmpeg_path)
     ytdlp_bundled = is_bundled(ytdlp_path)
+    executable = "yt-dlp.exe" if platform.system() == "Windows" else "yt-dlp"
+    can_restore = ((BIN_DIR / executable).is_file() and (BUNDLED_BIN_DIR / executable).is_file()
+                   and BIN_DIR.resolve() != BUNDLED_BIN_DIR.resolve())
 
     def parse_ffmpeg_version(output):
         for line in output.splitlines():
@@ -545,7 +554,7 @@ async def check_tools_status():
     ffmpeg_version, ytdlp_version, playwright_status = await asyncio.gather(
         get_ffmpeg_version(),
         get_ytdlp_version(),
-        tool_mgr.check_playwright_status(),
+        tool_mgr.check_playwright_status(force_refresh=force_refresh),
         return_exceptions=True,
     )
 
@@ -580,11 +589,13 @@ async def check_tools_status():
     tools.append(ToolStatus(
         id="ytdlp",
         name="yt-dlp",
-        description="视频下载引擎",
+        description="yt-dlp 命令行工具。应用下载使用随客户端发布的 Python 引擎。",
+        engine_version=tool_mgr.ytdlp_version,
+        can_restore=can_restore,
         installed=ytdlp_path is not None,
         version=ytdlp_version,
         path=str(ytdlp_path) if ytdlp_path else None,
-        required=True,
+        required=False,
         official_url="https://github.com/yt-dlp/yt-dlp",
         bundled=ytdlp_bundled,
         updating=tool_mgr._updating_tools.get("ytdlp", False)
@@ -631,8 +642,8 @@ async def get_storage_info(db: AsyncSession = Depends(get_session)):
         from sqlalchemy import select, func
         from src.models.download import DownloadTask
 
-        base_dir = get_base_dir()
-        data_dir = base_dir / "data"
+        from src.core.config_manager import DATA_DIR as data_dir
+        from src.core.downloaders.cache_manager import get_cache
 
         def get_dir_size(path: Path) -> int:
             """计算目录大小"""
@@ -659,23 +670,19 @@ async def get_storage_info(db: AsyncSession = Depends(get_session)):
 
         # 数据库大小
         db_path = data_dir / "database.db"
-        db_size = get_dir_size(db_path) if db_path.exists() else 0
+        db_size = sum(get_dir_size(path) for path in (
+            db_path, db_path.with_name("database.db-wal"), db_path.with_name("database.db-shm")
+        ) if path.is_file())
 
         # 缓存大小
-        temp_dir = data_dir / "temp"
-        cache_size = get_dir_size(temp_dir) if temp_dir.exists() else 0
+        cache_size = get_cache().get_stats()["total_size_bytes"]
 
         # 日志大小
         logs_dir = data_dir / "logs"
         logs_size = get_dir_size(logs_dir) if logs_dir.exists() else 0
 
-        # 获取下载历史计数
-        download_count = 0
-        try:
-            result = await db.execute(select(func.count()).select_from(DownloadTask))
-            download_count = result.scalar() or 0
-        except Exception as e:
-            logger.warning(f"Failed to get download count: {e}")
+        result = await db.execute(select(func.count()).select_from(DownloadTask).where(DownloadTask.save_history.is_(True)))
+        download_count = result.scalar() or 0
 
         return {
             "database_size": format_size(db_size),
@@ -691,35 +698,14 @@ async def get_storage_info(db: AsyncSession = Depends(get_session)):
 async def clear_cache():
     """清理所有缓存"""
     try:
-        base_dir = get_base_dir()
-        cleared_items = []
+        from src.core.downloaders.cache_manager import get_cache
 
-        # 清理 temp 目录
-        temp_dir = base_dir / "data" / "temp"
-        if temp_dir.exists():
-            shutil.rmtree(temp_dir)
-            temp_dir.mkdir(parents=True, exist_ok=True)
-            cleared_items.append("temp")
-
-        # 清理视频信息缓存目录
-        cache_dir = base_dir / "cache" / "video_info"
-        if cache_dir.exists():
-            shutil.rmtree(cache_dir)
-            cache_dir.mkdir(parents=True, exist_ok=True)
-            cleared_items.append("video_info")
-
-        # 清理内存缓存
-        try:
-            from src.core.downloaders.cache_manager import get_cache
-            video_cache = get_cache()
-            video_cache.clear()
-            cleared_items.append("memory_cache")
-        except Exception as e:
-            logger.warning(f"Failed to clear memory cache: {e}")
+        # 不递归删除 temp，用户可能把下载目录设置在其中。
+        get_cache().clear()
 
         return {
             "message": "缓存已清理",
-            "cleared": cleared_items
+            "cleared": ["video_info", "memory_cache"]
         }
     except Exception as e:
         logger.error(f"Failed to clear cache: {e}")
@@ -739,22 +725,16 @@ async def get_platform_info():
 
 @router.get("/downloads-path")
 async def get_downloads_path():
-    """获取 VidFlow 默认下载文件夹路径"""
+    """使用与新下载任务相同的目录。"""
+    from src.core.config_manager import get_config_manager
+
+    downloads_path = get_config_manager().get("download.default_path")
     try:
-        sys_platform = platform.system()
-
-        # 获取用户主目录下的 Downloads/VidFlow 文件夹
-        home_dir = os.path.expanduser("~")
-        downloads_path = os.path.join(home_dir, "Downloads", "VidFlow")
-
-        # 确保目录存在
         Path(downloads_path).mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail="无法访问下载目录") from exc
+    return {"path": downloads_path}
 
-        return {"path": downloads_path}
-    except Exception as e:
-        # 即使出错也返回 200，只是路径为空
-        print(f"Failed to get downloads path: {e}")
-        return {"path": ""}
 
 @router.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
@@ -802,6 +782,8 @@ async def install_ffmpeg():
             # 无法获取远程版本，进行更新以确保最新
             await tool_mgr.download_ffmpeg()
             ffmpeg_path = await tool_mgr.setup_ffmpeg()
+            tool_mgr.ffmpeg_path = ffmpeg_path
+            _version_cache.pop(str(ffmpeg_path), None)
             return {
                 "success": True,
                 "message": "FFmpeg 更新完成",
@@ -822,7 +804,7 @@ async def install_ffmpeg():
         logger.info(f"[Tools] FFmpeg version check: local={local_version}, remote={remote_version}")
 
         # 比较版本
-        if local_version == remote_version:
+        if local_version == remote_version and (BIN_DIR / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")).is_file():
             # 版本相同，无需更新
             logger.info(f"[Tools] FFmpeg is already up to date: {remote_version}")
             return {
@@ -837,6 +819,8 @@ async def install_ffmpeg():
         logger.info(f"[Tools] FFmpeg version mismatch, updating from {local_version} to {remote_version}...")
         await tool_mgr.download_ffmpeg()
         ffmpeg_path = await tool_mgr.setup_ffmpeg()
+        tool_mgr.ffmpeg_path = ffmpeg_path
+        _version_cache.pop(str(ffmpeg_path), None)
 
         # 保存版本号到文件
         try:
@@ -882,6 +866,8 @@ async def install_ytdlp():
             # 无法获取远程版本，进行更新以确保最新
             await tool_mgr.download_ytdlp()
             ytdlp_path = await tool_mgr.setup_ytdlp()
+            tool_mgr.ytdlp_path = ytdlp_path
+            _version_cache.pop(str(ytdlp_path), None)
             return {
                 "success": True,
                 "message": "yt-dlp 更新完成",
@@ -902,7 +888,7 @@ async def install_ytdlp():
         logger.info(f"[Tools] yt-dlp version check: local={local_version}, remote={remote_version}")
 
         # 比较版本
-        if local_version == remote_version:
+        if local_version == remote_version and (BIN_DIR / ("yt-dlp.exe" if os.name == "nt" else "yt-dlp")).is_file():
             # 版本相同，无需更新
             logger.info(f"[Tools] yt-dlp is already up to date: {remote_version}")
             return {
@@ -917,6 +903,8 @@ async def install_ytdlp():
         logger.info(f"[Tools] yt-dlp version mismatch, updating from {local_version} to {remote_version}...")
         await tool_mgr.download_ytdlp()
         ytdlp_path = await tool_mgr.setup_ytdlp()
+        tool_mgr.ytdlp_path = ytdlp_path
+        _version_cache.pop(str(ytdlp_path), None)
 
         # 保存版本号到文件
         try:
@@ -964,7 +952,7 @@ async def install_playwright(background_tasks: BackgroundTasks = None):
             try:
                 # 进度回调
                 async def progress_callback(percent, message):
-                    await ws_manager.send_tool_progress("playwright", percent, message)
+                    await ws_manager.send_tool_progress("playwright", min(percent, 99), message)
 
                 await ws_manager.send_tool_progress("playwright", 0, "开始安装 Playwright...")
                 result = await tool_mgr.install_playwright(progress_callback)
@@ -1049,30 +1037,21 @@ async def download_ytdlp():
 async def reset_ytdlp_to_bundled():
     """恢复 yt-dlp 到内置版本（删除下载的版本）"""
     try:
-        from pathlib import Path
-        import platform
+        from src.core.tool_manager import BIN_DIR, BUNDLED_BIN_DIR, get_tool_manager
 
-        # 确定下载文件的路径
-        system = platform.system()
-        exe_name = "yt-dlp.exe" if system == "Windows" else "yt-dlp"
+        exe_name = "yt-dlp.exe" if platform.system() == "Windows" else "yt-dlp"
+        downloaded = BIN_DIR / exe_name
+        bundled = BUNDLED_BIN_DIR / exe_name
+        if not bundled.is_file() or downloaded.resolve() == bundled.resolve():
+            raise HTTPException(status_code=409, detail="未找到独立的内置版本，已保留现有工具")
 
-        # 获取工具目录
-        base_dir = Path(__file__).parent.parent.parent
-        bin_dir = base_dir / "tools" / "bin"
-        downloaded_path = bin_dir / exe_name
-
-        if downloaded_path.exists():
-            downloaded_path.unlink()  # 删除文件
-            logger.info(f"Deleted downloaded yt-dlp: {downloaded_path}")
-            return {
-                "success": True,
-                "message": "已恢复到内置版本"
-            }
-        else:
-            return {
-                "success": True,
-                "message": "当前使用的就是内置版本"
-            }
+        downloaded.unlink(missing_ok=True)
+        (BIN_DIR / ".ytdlp_version").unlink(missing_ok=True)
+        get_tool_manager().ytdlp_path = bundled
+        _version_cache.pop(str(downloaded), None)
+        return {"success": True, "message": "已恢复到内置版本"}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Failed to reset yt-dlp: {e}")
         raise HTTPException(status_code=500, detail=f"恢复失败: {str(e)}")
@@ -1115,7 +1094,7 @@ def _clear_ai_status_cache():
     logger.info("[AI Status] 缓存已清除")
 
 @router.get("/tools/ai/status")
-async def get_ai_tools_status():
+async def get_ai_tools_status(force_refresh: bool = False):
     """
     检查 AI 工具状态（带缓存 + 异步更新）
 
@@ -1124,21 +1103,21 @@ async def get_ai_tools_status():
     2. 缓存过期但存在：立即返回旧缓存，后台异步更新（不阻塞响应）
     3. 缓存不存在：同步查询（仅首次或清除后）
 
-    这样确保接口永远不会超时，最差情况下返回略过期的数据
+    手动刷新跳过缓存，立即重新检测。
     """
     global _ai_status_cache, _ai_status_cache_time
 
     now = datetime.now()
 
     # 缓存有效：直接返回
-    if (_ai_status_cache is not None and
+    if (not force_refresh and _ai_status_cache is not None and
         _ai_status_cache_time is not None and
         now - _ai_status_cache_time < AI_STATUS_CACHE_TTL):
         logger.debug(f"[AI Status] 返回有效缓存（缓存时间: {_ai_status_cache_time}）")
         return _ai_status_cache
 
     # 缓存过期但存在：立即返回旧缓存，后台异步更新
-    if _ai_status_cache is not None:
+    if not force_refresh and _ai_status_cache is not None:
         logger.info("[AI Status] 缓存过期，返回旧缓存并后台更新")
 
         # 后台异步更新任务
@@ -1162,9 +1141,9 @@ async def get_ai_tools_status():
         # 立即返回旧缓存
         return _ai_status_cache
 
-    # 缓存不存在：同步查询（仅首次或清除后）
+    # 首次访问或手动刷新时同步查询
     try:
-        logger.info("[AI Status] 缓存不存在，同步查询AI工具状态")
+        logger.info("[AI Status] 同步查询AI工具状态")
         from src.core.tool_manager import get_tool_manager
         tool_mgr = get_tool_manager()
         status = await tool_mgr.check_ai_tools_status()
@@ -1212,7 +1191,7 @@ async def install_ai_tools(version: str = "cpu", background_tasks: BackgroundTas
             try:
                 # 进度回调
                 async def progress_callback(percent, message):
-                    await ws_manager.send_tool_progress("ai-tools", percent, message)
+                    await ws_manager.send_tool_progress("ai-tools", min(percent, 99), message)
 
                 await ws_manager.send_tool_progress("ai-tools", 0, "开始安装 AI 工具...")
                 result = await tool_mgr.install_ai_tools(version, progress_callback)
@@ -1270,7 +1249,7 @@ async def uninstall_ai_tools(background_tasks: BackgroundTasks = None):
             try:
                 # 进度回调
                 async def progress_callback(percent, message):
-                    await ws_manager.send_tool_progress("ai-tools-uninstall", percent, message)
+                    await ws_manager.send_tool_progress("ai-tools-uninstall", min(percent, 99), message)
 
                 await ws_manager.send_tool_progress("ai-tools-uninstall", 0, "开始卸载 AI 工具...")
                 result = await tool_mgr.uninstall_ai_tools(progress_callback)
@@ -1281,12 +1260,12 @@ async def uninstall_ai_tools(background_tasks: BackgroundTasks = None):
                 if result.get("success"):
                     await ws_manager.send_tool_progress("ai-tools-uninstall", 100, result.get("message", "卸载完成"))
                 else:
-                    await ws_manager.send_tool_progress("ai-tools-uninstall", 100, result.get("error", "卸载失败"))
+                    await ws_manager.send_tool_error("ai-tools-uninstall", result.get("error") or "卸载失败")
                     logger.warning(f"AI tools uninstall partial failure: {result}")
             except Exception as e:
                 logger.error(f"Background uninstall task failed: {e}", exc_info=True)
                 _clear_ai_status_cache()  # 失败也清除缓存
-                await ws_manager.send_tool_progress("ai-tools-uninstall", 100, f"卸载失败: {str(e)}")
+                await ws_manager.send_tool_error("ai-tools-uninstall", f"卸载失败: {str(e)}")
 
         if background_tasks:
             background_tasks.add_task(uninstall_task)
@@ -1622,7 +1601,7 @@ async def install_gpu_package(background_tasks: BackgroundTasks = None):
             try:
                 # 进度回调
                 async def progress_callback(percent, message):
-                    await ws_manager.send_tool_progress("gpu", percent, message)
+                    await ws_manager.send_tool_progress("gpu", min(percent, 99), message)
 
                 await ws_manager.send_tool_progress("gpu", 0, "开始安装 GPU 加速包...")
                 result = await gpu_mgr.install_gpu_package(progress_callback)
@@ -1782,7 +1761,7 @@ def get_cookies_dir() -> Path:
 # ===== Cookie/CORS 测试与示例 API =====
 
 @router.post("/auth/test/login")
-async def auth_test_login(response: Response, request: Request):
+async def auth_test_login(response: Response):
     """设置测试会话 Cookie（用于验证 Set-Cookie/CORS/withCredentials）"""
     try:
         session_value = f"test-session-{int(datetime.now().timestamp())}"
@@ -1797,35 +1776,6 @@ async def auth_test_login(response: Response, request: Request):
             httponly=True,
             samesite="lax",
         )
-        # region agent log
-        try:
-            log_path = Path(r"d:\Coding Project\VidFlow\VidFlow-Desktop\.cursor\debug.log")
-            payload = {
-                "sessionId": "debug-session",
-                "runId": "pre-fix",
-                "hypothesisId": "H1",
-                "location": "backend/src/api/system.py:auth_test_login",
-                "message": "Set-Cookie configuration observed",
-                "data": {
-                    "origin": request.headers.get("origin"),
-                    "host": request.headers.get("host"),
-                    "cookie": {
-                        "name": "vidflow_session",
-                        "domain": None,
-                        "samesite": "lax",
-                        "secure": False,
-                        "path": "/",
-                        "max_age": 7 * 24 * 3600
-                    }
-                },
-                "timestamp": int(datetime.now().timestamp() * 1000)
-            }
-            log_path.parent.mkdir(parents=True, exist_ok=True)
-            with log_path.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(payload, ensure_ascii=False) + "\n")
-        except Exception:
-            pass
-        # endregion
         return {
             "status": "success",
             "message": "测试登录成功，已设置 Cookie",
@@ -1855,6 +1805,7 @@ class CookieStatus(BaseModel):
     name: str
     description: str
     configured: bool
+    browser_supported: bool
     category: str
     file_size: Optional[int] = None
     last_modified: Optional[str] = None
@@ -1868,6 +1819,8 @@ class CookieContent(BaseModel):
 async def get_cookies_status():
     """获取所有平台的Cookie配置状态"""
     try:
+        from src.core.cookie_helper import PLATFORM_DOMAINS, PLATFORM_URLS
+
         cookies_dir = get_cookies_dir()
         status_list = []
 
@@ -1880,6 +1833,7 @@ async def get_cookies_status():
                 name=platform_info["name"],
                 description=platform_info["description"],
                 configured=configured,
+                browser_supported=platform_id in PLATFORM_URLS and platform_id in PLATFORM_DOMAINS,
                 category=platform_info["category"],
                 guide_url=platform_info["guide_url"]
             )
@@ -1950,24 +1904,29 @@ async def extract_cookies_from_installed_browser(request: dict = Body(...)):
 
         cookies_dir = get_cookies_dir()
         cookie_file = cookies_dir / SUPPORTED_PLATFORMS[platform_id]["filename"]
-        content = result.get("content") or ""
+        content = result.pop("content", "")
+        if not content or not validate_netscape_cookie_format(content)[0]:
+            return {
+                "status": "error", "error": "未读取到有效的平台 Cookie，原配置未更改",
+                "error_code": "NO_COOKIES_FOUND",
+            }
 
-        if content:
-            try:
-                write_cookie_file(cookie_file, content)
-            except Exception as write_error:
-                logger.error(f"写入 Cookie 文件失败: {write_error}")
-                return {
-                    "status": "error",
-                    "error": f"保存 Cookie 文件失败: {str(write_error)}"
-                }
+        try:
+            write_cookie_file(cookie_file, content)
+        except Exception as write_error:
+            logger.error(f"写入 Cookie 文件失败: {write_error}")
+            return {
+                "status": "error",
+                "error": "保存 Cookie 文件失败，请检查文件写入权限",
+                "error_code": "SAVE_FAILED",
+            }
 
-            try:
-                stat = cookie_file.stat()
-                result["file_size"] = stat.st_size
-                result["last_modified"] = datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
-            except Exception:
-                pass
+        try:
+            stat = cookie_file.stat()
+            result["file_size"] = stat.st_size
+            result["last_modified"] = datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+        except Exception:
+            pass
 
         return result
     except Exception as e:
@@ -2022,7 +1981,7 @@ async def save_cookie_content(platform: str, cookie_data: CookieContent):
         cookie_file = cookies_dir / SUPPORTED_PLATFORMS[platform]["filename"]
 
         # 验证 Cookie 格式
-        is_valid, errors, cleaned_content = validate_netscape_cookie_format(cookie_data.content)
+        _, errors, _ = validate_netscape_cookie_format(cookie_data.content)
 
         if errors:
             # 有格式错误，返回详细错误信息
@@ -2041,29 +2000,6 @@ async def save_cookie_content(platform: str, cookie_data: CookieContent):
 
         # 保存Cookie内容
         write_cookie_file(cookie_file, cookie_data.content)
-        # region agent log
-        try:
-            log_path = Path(r"d:\Coding Project\VidFlow\VidFlow-Desktop\.cursor\debug.log")
-            payload = {
-                "sessionId": "debug-session",
-                "runId": "pre-fix",
-                "hypothesisId": "H2",
-                "location": "backend/src/api/system.py:save_cookie_content",
-                "message": "Cookie file persisted",
-                "data": {
-                    "platform": platform,
-                    "file": str(cookie_file),
-                    "contentLength": len(cookie_data.content or ""),
-                    "existsAfterWrite": cookie_file.exists()
-                },
-                "timestamp": int(datetime.now().timestamp() * 1000)
-            }
-            log_path.parent.mkdir(parents=True, exist_ok=True)
-            with log_path.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(payload, ensure_ascii=False) + "\n")
-        except Exception:
-            pass
-        # endregion
 
         return {
             "status": "success",
@@ -2112,7 +2048,7 @@ async def check_selenium_status():
         from src.core.cookie_helper import get_cookie_browser_manager
 
         manager = get_cookie_browser_manager()
-        status = manager.get_status()
+        status = await manager.get_live_status()
 
         return {
             "status": "success",
@@ -2167,23 +2103,27 @@ async def extract_cookies_from_browser():
 
         # 自动保存到文件
         platform = result.get("platform")
-        content = result.get("content")
+        content = result.pop("content", "")
+        if platform == "xinpianchang" and result.get("count") == 0:
+            # 仅捕获页面的场景没有新 Cookie，保留原有配置。
+            return result
+        if platform not in SUPPORTED_PLATFORMS or not content or not validate_netscape_cookie_format(content)[0]:
+            return {"status": "error", "error": "未读取到有效的平台 Cookie，原配置未更改"}
 
-        if platform and content:
-            cookies_dir = get_cookies_dir()
-            # 确保目录存在
-            cookies_dir.mkdir(parents=True, exist_ok=True)
+        cookies_dir = get_cookies_dir()
+        # 确保目录存在
+        cookies_dir.mkdir(parents=True, exist_ok=True)
 
-            cookie_file = cookies_dir / SUPPORTED_PLATFORMS[platform]["filename"]
-            try:
-                write_cookie_file(cookie_file, content)
-                logger.info(f"自动保存 {platform} Cookie 到文件: {cookie_file}")
-            except Exception as write_error:
-                logger.error(f"写入 Cookie 文件失败: {write_error}")
-                return {
-                    "status": "error",
-                    "error": f"保存 Cookie 文件失败: {str(write_error)}"
-                }
+        cookie_file = cookies_dir / SUPPORTED_PLATFORMS[platform]["filename"]
+        try:
+            write_cookie_file(cookie_file, content)
+            logger.info(f"自动保存 {platform} Cookie 到文件: {cookie_file}")
+        except Exception as write_error:
+            logger.error(f"写入 Cookie 文件失败: {write_error}")
+            return {
+                "status": "error",
+                "error": f"保存 Cookie 文件失败: {str(write_error)}"
+            }
 
         return result
     except Exception as e:

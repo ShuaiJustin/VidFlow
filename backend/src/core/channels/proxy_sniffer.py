@@ -926,6 +926,8 @@ class ProxySniffer:
         if not matched_processes:
             return []
 
+        import psutil
+
         terminated_processes = []
         for proc in matched_processes:
             try:
@@ -5223,6 +5225,15 @@ class VideoSnifferAddon:
             if injected:
                 return
 
+            # 缩略图与视频可能共用标识。在视频路径过滤和去重之前单独处理图片。
+            content_type = flow.response.headers.get("Content-Type", "")
+            if content_type.lower().startswith("image/"):
+                image = urlparse(url)
+                if (image.hostname == "finder.video.qq.com" and image.path.endswith("/stodownload")
+                        and flow.response.status_code == 200):
+                    self._cache_thumbnail_from_image(url, content_type)
+                return
+
             # 早期去重：在 URL 匹配和日志之前检查，避免 Range 请求日志洪泛
             # 长视频 CDN 会发送数十个 Range 请求，每个都会触发 URL 匹配和日志
             early_video_id = PlatformDetector.extract_video_id(url)
@@ -5265,18 +5276,11 @@ class VideoSnifferAddon:
                         del self._recent_video_ids[k]
 
             # 检查 Content-Type（更宽松的检查）
-            content_type = flow.response.headers.get("Content-Type", "")
             content_length = flow.response.headers.get("Content-Length", "0")
             request_method = getattr(flow.request, "method", None)
             if not isinstance(request_method, str) or not request_method.strip():
                 request_method = "GET"
             request_method = request_method.upper()
-
-            # 明确的图片类型直接跳过，不可能是视频
-            ct_lower = content_type.lower()
-            if ct_lower.startswith("image/"):
-                logger.debug("跳过图片类型响应: %s, Content-Type: %s", url[:120], content_type)
-                return
 
             # 如果是视频号域名，即使 Content-Type 不匹配也尝试添加
             is_video_domain = PlatformDetector.is_channels_video_url(url)
@@ -5293,8 +5297,6 @@ class VideoSnifferAddon:
 
             # 对于视频号域名，即使 Content-Type 不是视频也记录（可能是加密的）
             if is_video_domain and not is_video_type:
-                if self._cache_thumbnail_from_image(url, content_type):
-                    return
                 if is_large_file:
                     logger.info(f"Large file from video domain (may be encrypted): {url}, size: {content_length}")
                 else:

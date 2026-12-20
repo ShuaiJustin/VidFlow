@@ -94,7 +94,7 @@ export function CustomUpdateNotification() {
           ? '更新包已校验，请打开安装包完成安装'
           : info?.type === 'delta'
           ? '重启应用即可完成更新'
-          : '重启应用后会静默完成安装',
+          : 'VidFlow 将退出并静默安装更新，安装完成后自动启动',
         action: {
           label: info?.manualInstall ? '打开安装包' : '立即重启',
           onClick: handleInstall
@@ -140,6 +140,9 @@ export function CustomUpdateNotification() {
     window.electron.on('download-start', handleDownloadStart);
     window.electron.on('download-progress', handleDownloadProgress);
     window.electron.on('download-cancelled', handleDownloadCancelled);
+    window.electron.invoke?.('custom-update-ready').catch(error => {
+      console.warn('无法恢复更新提示', error);
+    });
 
     return () => {
       if (!window.electron) {
@@ -164,6 +167,13 @@ export function CustomUpdateNotification() {
     try {
       setShowCard(false);
       const result = await window.electron?.installUpdate();
+      if (result?.requiresDownload) {
+        setUpdateDownloaded(false);
+        setDownloadPercent(0);
+        setShowCard(true);
+        toast.error('更新包已失效，请重新下载');
+        return;
+      }
       if (!result?.success) throw new Error(result?.error || '安装器没有返回成功结果');
       if (result.manualInstall) toast.info('请完成手动安装', { description: '更新包已打开；安装完成后再启动应用' });
     } catch (error) {

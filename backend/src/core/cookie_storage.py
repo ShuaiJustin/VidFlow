@@ -36,57 +36,65 @@ def validate_netscape_cookie_format(content: str) -> Tuple[bool, List[str], str]
     """
     errors = []
     valid_lines = []
+    cookie_count = 0
 
     lines = content.split('\n')
 
     for line_num, line in enumerate(lines, 1):
         # 跳过空行和注释
         stripped = line.strip()
-        if not stripped or stripped.startswith('#'):
+        if not stripped or (stripped.startswith('#') and not stripped.startswith('#HttpOnly_')):
             valid_lines.append(line)
             continue
 
         # Netscape Cookie 格式: domain, flag, path, secure, expiration, name, value
         # 使用 tab 分隔，共 7 个字段
-        parts = line.split('\t')
+        parts = line.removeprefix('#HttpOnly_').split('\t')
 
         if len(parts) < 7:
             errors.append(f"第 {line_num} 行: 字段数量不足 (需要 7 个字段，实际 {len(parts)} 个)")
             continue
 
-        domain, flag, path, secure, expiration, name, value = parts[0], parts[1], parts[2], parts[3], parts[4], parts[5], parts[6] if len(parts) > 6 else ""
+        if len(parts) > 7:
+            errors.append(f"第 {line_num} 行: 字段数量过多 (需要 7 个字段)")
+            continue
+
+        domain, flag, path, secure, expiration, name, value = parts
 
         # 验证必需字段
-        if not domain:
+        if not domain.strip():
             errors.append(f"第 {line_num} 行: domain 为空")
             continue
 
-        if not name:
+        if not name.strip():
             errors.append(f"第 {line_num} 行: name 为空")
             continue
 
-        if not path:
-            errors.append(f"第 {line_num} 行: path 为空")
+        if not path.startswith('/'):
+            errors.append(f"第 {line_num} 行: path 必须以 / 开头")
             continue
 
         # 验证 flag 和 secure 字段
         if flag.upper() not in ('TRUE', 'FALSE'):
-            errors.append(f"第 {line_num} 行: flag 字段无效 (应为 TRUE 或 FALSE，实际为 '{flag}')")
+            errors.append(f"第 {line_num} 行: flag 字段无效 (应为 TRUE 或 FALSE)")
             continue
 
         if secure.upper() not in ('TRUE', 'FALSE'):
-            errors.append(f"第 {line_num} 行: secure 字段无效 (应为 TRUE 或 FALSE，实际为 '{secure}')")
+            errors.append(f"第 {line_num} 行: secure 字段无效 (应为 TRUE 或 FALSE)")
             continue
 
         # 验证 expiration 是数字
         try:
             int(expiration)
         except ValueError:
-            errors.append(f"第 {line_num} 行: expiration 字段无效 (应为数字，实际为 '{expiration}')")
+            errors.append(f"第 {line_num} 行: expiration 字段无效 (应为数字)")
             continue
 
-        # 这一行有效
+        cookie_count += 1
         valid_lines.append(line)
+
+    if not cookie_count and not errors:
+        errors.append("未检测到任何 Cookie 行")
 
     cleaned_content = '\n'.join(valid_lines)
     is_valid = len(errors) == 0

@@ -72,6 +72,23 @@ class CustomUpdater extends EventEmitter {
 
   dispose() { this.stopAutoCheck(); this.cancelDownload(); }
 
+  notifyAvailable() {
+    const info = this.updateInfo;
+    if (!info?.has_update) return;
+    this.emit('update-available', info);
+    if (this.downloadedFilePath && this.downloadedIdentity === info.release_identity) {
+      this.notifyDownloaded(info);
+    } else if (this.downloading) {
+      this.emit('download-start', { type: 'full' });
+      this.emit('download-progress', { percent: this.downloadProgress });
+    }
+  }
+
+  notifyDownloaded(info) {
+    this.emit('update-downloaded', { version: info.version, path: this.downloadedFilePath,
+      type: 'full', requiresRestart: this.platform === 'win32', manualInstall: this.platform !== 'win32' });
+  }
+
   validateRelease(release) {
     if (!release || typeof release !== 'object' || Array.isArray(release)) throw new Error('Invalid update release');
     if (release.schema_version !== 1) throw new Error('Unsupported update release schema version');
@@ -140,16 +157,18 @@ class CustomUpdater extends EventEmitter {
       this.updateInfo = info;
       if (!info.has_update) this.emit('update-not-available', info);
       else {
-        this.emit('update-available', info);
+        this.notifyAvailable();
       }
     } catch (error) {
+      const hadOffer = this.updateInfo?.has_update;
       this.updateInfo = null;
       this.downloadedFilePath = null;
       this.downloadedIdentity = null;
+      if (hadOffer) this.emit('update-not-available');
       this.emit('error', error);
       throw error;
     }
-    if (this.autoDownload && info.has_update && !info.rollout_blocked && !this.downloading && !this.installing) await this.downloadUpdate();
+    if (this.autoDownload && info.has_update && !info.rollout_blocked && !this.downloadedFilePath && !this.downloading && !this.installing) await this.downloadUpdate();
     return info;
   }
 
@@ -162,13 +181,15 @@ class CustomUpdater extends EventEmitter {
 
   async refreshEligibility(info) {
     const fresh = await this.requestUpdateInfo();
-    this.assertEligible(fresh);
-    if (fresh.release_identity !== info.release_identity) {
+    if (!fresh.has_update || fresh.rollout_blocked || fresh.release_identity !== info.release_identity) {
       this.updateInfo = fresh;
       this.downloadedFilePath = null;
       this.downloadedIdentity = null;
+      this.emit(fresh.has_update && !fresh.rollout_blocked ? 'update-available' : 'update-not-available', fresh);
+      this.assertEligible(fresh);
       throw new Error('Update release changed; check for updates again');
     }
+    this.assertEligible(fresh);
     return fresh;
   }
 
@@ -182,6 +203,7 @@ class CustomUpdater extends EventEmitter {
     if (this.downloading || this.installing) throw new Error('Update operation already in progress');
     const info = this.assertEligible();
     this.downloading = true;
+    this.downloadProgress = 0;
     this.downloadController = new AbortController();
     const signal = this.downloadController.signal;
     this.downloadedFilePath = null;
@@ -243,7 +265,7 @@ class CustomUpdater extends EventEmitter {
       this.downloadedIdentity = info.release_identity;
       await this.reportDownloadComplete(info);
       signal.throwIfAborted();
-      this.emit('update-downloaded', { version: info.version, path: localPath, type: 'full', requiresRestart: this.platform === 'win32', manualInstall: this.platform !== 'win32' });
+      this.notifyDownloaded(info);
     } catch (error) {
       if (error.response?.status === 416) discard = true;
       if (discard) for (const file of [partialPath, bindingPath]) if (file && fs.existsSync(file)) fs.unlinkSync(file);
@@ -311,21 +333,30 @@ class CustomUpdater extends EventEmitter {
   async quitAndInstall() {
     if (this.installing || this.downloading) throw new Error('Update operation already in progress');
     const info = this.assertEligible();
-    if (!this.downloadedFilePath || this.downloadedIdentity !== info.release_identity) throw new Error('No verified update downloaded');
+    if (!this.downloadedFilePath || this.downloadedIdentity !== info.release_identity) {
+      throw Object.assign(new Error('No verified update downloaded'), { requiresDownload: true });
+    }
     if (!['win32', 'darwin'].includes(this.platform)) throw new Error(`Automatic installation is unavailable on this platform; install the verified package manually: ${this.downloadedFilePath}`);
     this.installing = true;
     let marker;
     try {
       await this.refreshEligibility(info);
-      if (fs.statSync(this.downloadedFilePath).size !== info.file_size || (await this.calculateFileHash(this.downloadedFilePath)) !== info.file_hash) {
-        this.downloadedFilePath = null; this.downloadedIdentity = null; throw new Error('Installer integrity verification failed');
+      try {
+        if (fs.statSync(this.downloadedFilePath).size !== info.file_size || (await this.calculateFileHash(this.downloadedFilePath)) !== info.file_hash) {
+          throw new Error('Installer integrity verification failed');
+        }
+      } catch (error) {
+        this.downloadedFilePath = null;
+        this.downloadedIdentity = null;
+        error.requiresDownload = true;
+        throw error;
       }
       marker = this.writePendingInstallMarker(info);
       await this.postStat('install', { ...marker, status: 'started' });
       if (this.platform === 'win32') {
         const { spawn } = require('child_process');
         await new Promise((resolve, reject) => {
-          const child = spawn(this.downloadedFilePath, ['/S'], { detached: true, stdio: 'ignore', windowsHide: true });
+          const child = spawn(this.downloadedFilePath, ['/S', '--updated', '--force-run'], { detached: true, stdio: 'ignore', windowsHide: true });
           child.once('error', reject);
           child.once('spawn', () => { child.unref(); resolve(); });
         });

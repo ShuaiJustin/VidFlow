@@ -333,7 +333,7 @@ async def process_subtitle_task(task_id: str, request: SubtitleGenerateRequest):
             if not task:
                 logger.error(f"Task not found: {task_id}")
                 return
-            if getattr(task, "cancelled", False) or task.status == "cancelled":
+            if getattr(task, "cancelled", False) or task.status in ("cancelled", "paused"):
                 return
 
             task.status = "processing"
@@ -354,7 +354,7 @@ async def process_subtitle_task(task_id: str, request: SubtitleGenerateRequest):
                     task_inner = result_inner.scalar_one_or_none()
                     if not task_inner:
                         return
-                    if getattr(task_inner, "cancelled", False) or task_inner.status == "cancelled":
+                    if getattr(task_inner, "cancelled", False) or task_inner.status in ("cancelled", "paused"):
                         raise asyncio.CancelledError()
                     task_inner.progress = round(progress, 1)
                     await db_inner.commit()
@@ -398,7 +398,12 @@ async def process_subtitle_task(task_id: str, request: SubtitleGenerateRequest):
             if getattr(task, "cancelled", False) or task.status == "cancelled":
                 return
 
-            task.status = "completed"
+            failed_languages = result_data.get("failed_languages", [])
+            task.status = "failed" if failed_languages else "completed"
+            if failed_languages:
+                task.error = _serialize_subtitle_error(
+                    RuntimeError(f"字幕翻译失败（{', '.join(failed_languages)}），已保留成功生成的字幕")
+                )
             task.progress = 100.0
             task.output_files = result_data["output_files"]
             task.detected_language = result_data["language"]
@@ -412,12 +417,13 @@ async def process_subtitle_task(task_id: str, request: SubtitleGenerateRequest):
                 "type": "subtitle_task_complete",
                 "data": {
                     "task_id": task_id,
-                    "success": True,
+                    "success": not failed_languages,
+                    "error": task.error,
                     "output_files": result_data["output_files"]
                 }
             })
 
-            logger.info(f"Subtitle task completed: {task_id}")
+            logger.info("Subtitle task %s: %s", task.status, task_id)
 
     except asyncio.CancelledError:
         logger.info(f"Subtitle task cancelled: {task_id}")
@@ -429,7 +435,7 @@ async def process_subtitle_task(task_id: str, request: SubtitleGenerateRequest):
                 )
                 task = result.scalar_one_or_none()
                 if task:
-                    if task.status != "cancelled":
+                    if task.status not in ("cancelled", "paused"):
                         task.cancelled = True
                         task.status = "cancelled"
                         task.completed_at = datetime.utcnow()
@@ -587,6 +593,31 @@ async def generate_subtitle(
                 "hint": "请重试，或查看日志获取更多信息",
             },
         )
+
+
+async def generate_after_download(file_path: Optional[str], title: Optional[str]):
+    """复用手动字幕任务，字幕失败不改变已完成的下载。"""
+    config = get_config_manager()
+    if not file_path or not config.get("download.auto_subtitle", False):
+        return
+    try:
+        translate = (config.get("download.auto_translate") is True
+                     and config.get("download.online_translation_confirmed") is True)
+        request = SubtitleGenerateRequest(
+            video_path=file_path,
+            video_title=title,
+            model=config.get("subtitle.default_model", "base"),
+            source_language=config.get("subtitle.default_source_lang", "auto"),
+            target_languages=config.get("subtitle.default_target_langs", ["zh"]) if translate else [],
+        )
+        async with AsyncSessionLocal() as session:
+            await generate_subtitle(request, session)
+    except Exception as exc:
+        detail = getattr(exc, "detail", None)
+        message = (detail.get("message") if isinstance(detail, dict) else None) or "请检查字幕工具和文件权限"
+        logger.warning("Automatic subtitle task could not start: %s", message)
+        await get_ws_manager().broadcast({"type": "auto_subtitle_error", "message": message}, skip_throttle=True)
+
 
 @router.get("/tasks")
 async def get_subtitle_tasks(db: AsyncSession = Depends(get_session)):
@@ -814,9 +845,25 @@ async def delete_subtitle_task(task_id: str, db: AsyncSession = Depends(get_sess
             },
         )
 
+    # 停止仍在运行的任务，避免删除后继续占用 CPU/GPU
+    running = _running_subtitle_tasks.get(task_id)
+    if running and not running.done():
+        running.cancel()
+    _paused_subtitle_tasks.pop(task_id, None)
+
     await db.delete(task)
     await db.commit()
     return {"success": True, "message": "任务已删除"}
+
+def _available_burn_path(output: str) -> str:
+    path = Path(output).absolute()
+    candidate = path
+    number = 1
+    while candidate.exists() or candidate.is_symlink():
+        candidate = path.with_name(f"{path.stem} ({number}){path.suffix}")
+        number += 1
+    return str(candidate)
+
 
 class BurnSubtitleRequest(BaseModel):
     video_path: str
@@ -841,7 +888,7 @@ async def burn_subtitle_to_video(request: BurnSubtitleRequest):
         if not output_path:
             output_path = str(video_file.parent / f"{video_file.stem}_subtitled{video_file.suffix}")
 
-        # 获取 FFmpeg 路径
+        output_path = _available_burn_path(output_path)
         from src.core.tool_manager import get_tool_manager
         tool_manager = get_tool_manager()
         ffmpeg_path = tool_manager.get_ffmpeg_path()
@@ -849,17 +896,16 @@ async def burn_subtitle_to_video(request: BurnSubtitleRequest):
         if not ffmpeg_path:
             raise HTTPException(status_code=500, detail="FFmpeg 未安装")
 
-        # 构建 FFmpeg 命令（使用 filter_complex 更安全）
-        subtitle_path_escaped = str(subtitle_file).replace('\\', '\\\\').replace(':', '\\:')
-
+        # 在字幕目录中用文件名构造滤镜，避开 Windows 盘符和分隔符转义。
+        subtitle_name = subtitle_file.name.replace(":", r"\:")
         cmd = [
             str(ffmpeg_path),
-            '-i', str(video_file),
-            '-filter_complex', f"[0:v]subtitles={subtitle_path_escaped}[v]",
+            '-i', str(video_file.absolute()),
+            '-filter_complex', f"[0:v]subtitles='{subtitle_name}'[v]",
             '-map', '[v]',
-            '-map', '0:a',
+            '-map', '0:a?',
             '-c:a', 'copy',
-            '-y',
+            '-n',
             str(output_path)
         ]
 
@@ -869,7 +915,8 @@ async def burn_subtitle_to_video(request: BurnSubtitleRequest):
         process = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE
+            stderr=asyncio.subprocess.PIPE,
+            cwd=str(subtitle_file.parent),
         )
 
         stdout, stderr = await process.communicate()
@@ -887,6 +934,8 @@ async def burn_subtitle_to_video(request: BurnSubtitleRequest):
             "message": "字幕烧录完成"
         }
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Failed to burn subtitle: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -984,10 +1033,11 @@ async def process_burn_subtitle_task(task_id: str, request: CreateBurnSubtitleTa
                     logger.error(f"Burn task not found: {task_id}")
                     return
 
-                if getattr(task, "cancelled", False) or task.status == "cancelled":
+                if getattr(task, "cancelled", False) or task.status in ("cancelled", "paused"):
                     return
 
                 # 更新状态为烧录中
+                task.output_path = _available_burn_path(task.output_path)
                 task.status = "burning"
                 task.started_at = datetime.utcnow()
                 await db.commit()
@@ -1037,7 +1087,7 @@ async def process_burn_subtitle_task(task_id: str, request: CreateBurnSubtitleTa
                 # 注意：subtitles 滤镜必须在 CPU 上运行，所以不使用 hwaccel 解码
                 # GPU 加速主要体现在编码阶段，可以提升 2-3 倍速度
                 cmd = [str(ffmpeg_path)]
-                cmd.extend(['-i', str(request.video_path)])
+                cmd.extend(['-i', str(Path(request.video_path).absolute())])
 
                 # 视频滤镜（字幕烧录）- 始终在 CPU 上处理
                 cmd.extend(['-vf', f"subtitles='{subtitle_filename_escaped}'"])
@@ -1055,7 +1105,7 @@ async def process_burn_subtitle_task(task_id: str, request: CreateBurnSubtitleTa
                     cmd.extend(['-c:v', 'libx264', '-preset', 'medium', '-crf', '23'])
 
                 # 音频直接复制
-                cmd.extend(['-c:a', 'copy', '-y', str(task.output_path)])
+                cmd.extend(['-c:a', 'copy', '-n', str(task.output_path)])
 
                 # 添加 -progress 参数让 FFmpeg 以行格式输出进度到 stdout
                 cmd.extend(['-progress', 'pipe:1', '-stats_period', '1'])
@@ -1068,6 +1118,8 @@ async def process_burn_subtitle_task(task_id: str, request: CreateBurnSubtitleTa
                     stderr=asyncio.subprocess.PIPE,
                     cwd=str(subtitle_dir)  # 关键：设置工作目录
                 )
+                # 并发读取 stderr，否则 FFmpeg 的统计输出会填满管道缓冲区导致进程卡死
+                stderr_reader = asyncio.create_task(process.stderr.read())
 
                 # FFmpeg -progress 输出格式: out_time_us=微秒数
                 time_pattern = re.compile(r"out_time_us=(\d+)")
@@ -1101,7 +1153,7 @@ async def process_burn_subtitle_task(task_id: str, request: CreateBurnSubtitleTa
                 await process.wait()
 
                 if process.returncode != 0:
-                    stderr_full = await process.stderr.read()
+                    stderr_full = await stderr_reader
                     raise Exception(f"FFmpeg error: {stderr_full.decode(errors='ignore')}")
 
                 # 更新任务为完成
@@ -1179,7 +1231,7 @@ async def process_burn_subtitle_task(task_id: str, request: CreateBurnSubtitleTa
                 task = result.scalar_one_or_none()
                 if task:
                     cancel_progress = task.progress or 0
-                    if task.status != "cancelled":
+                    if task.status not in ("cancelled", "paused"):
                         task.cancelled = True
                         task.status = "cancelled"
                         task.completed_at = datetime.utcnow()
@@ -1235,7 +1287,7 @@ async def create_burn_subtitle_task(
             id=task_id,
             video_path=request.video_path,
             subtitle_path=request.subtitle_path,
-            output_path=output_path,
+            output_path=_available_burn_path(output_path),
             video_title=request.video_title or video_path.stem,
             status="pending",
             progress=0.0
@@ -1454,6 +1506,12 @@ async def delete_burn_subtitle_task(task_id: str, db: AsyncSession = Depends(get
     task = result.scalar_one_or_none()
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
+
+    # 停止仍在运行的烧录（会终止 FFmpeg 进程）
+    running = _running_burn_subtitle_tasks.get(task_id)
+    if running and not running.done():
+        running.cancel()
+    _paused_burn_tasks.pop(task_id, None)
 
     await db.delete(task)
     await db.commit()

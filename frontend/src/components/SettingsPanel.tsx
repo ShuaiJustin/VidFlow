@@ -1,4 +1,6 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
+  AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from './ui/alert-dialog';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/card';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
@@ -35,16 +37,21 @@ interface SettingsPanelProps {
   targetCookiePlatform?: string | null;
   targetCookieUrl?: string | null;
   onCookiePlatformHandled?: () => void;
+  onShowAbout?: () => void;
 }
 
-export function SettingsPanel({ appVersion, targetCookiePlatform, targetCookieUrl, onCookiePlatformHandled }: SettingsPanelProps) {
-  const { settings, updateSettings, resetSettings } = useSettings();
-  const [localSettings, setLocalSettings] = useState<Settings>(settings);
-  const [hasChanges, setHasChanges] = useState(false);
+export function SettingsPanel({ appVersion, targetCookiePlatform, targetCookieUrl, onCookiePlatformHandled, onShowAbout }: SettingsPanelProps) {
+  const { settings, updateSettings, resetSettings, loading, error, reload, draft, setDraft, writing } = useSettings();
+  const localSettings = { ...settings, ...draft };
+  const hasChanges = Object.keys(draft).length > 0;
+  const disabled = loading || !!error || writing;
+  const t = (zh: string, en: string) => settings.language === 'en' ? en : zh;
+  const [confirmReset, setConfirmReset] = useState(false);
   const [storageInfo, setStorageInfo] = useState<any>(null);
+  const [storageError, setStorageError] = useState(false);
+  const storageRequest = useRef(0);
   const [clearingCache, setClearingCache] = useState(false);
   const [checkingAppUpdates, setCheckingAppUpdates] = useState(false);
-  const [saving, setSaving] = useState(false);
   const [activeSettingsTab, setActiveSettingsTab] = useState('download');
 
   // 当有目标 Cookie 平台时，自动切换到 cookies 标签页
@@ -54,31 +61,14 @@ export function SettingsPanel({ appVersion, targetCookiePlatform, targetCookieUr
     }
   }, [targetCookiePlatform]);
 
-  useEffect(() => {
-    if (!hasChanges) {
-      setLocalSettings(settings);
-    }
-  }, [settings, hasChanges]);
-
-  const computeHasChanges = (a: Settings, b: Settings) => {
-    return (
-      a.downloadPath !== b.downloadPath ||
-      a.defaultQuality !== b.defaultQuality ||
-      a.defaultFormat !== b.defaultFormat ||
-      a.maxConcurrentDownloads !== b.maxConcurrentDownloads ||
-      a.autoSubtitle !== b.autoSubtitle ||
-      a.autoTranslate !== b.autoTranslate ||
-      a.theme !== b.theme ||
-      a.language !== b.language ||
-      a.notifications !== b.notifications ||
-      a.autoUpdate !== b.autoUpdate ||
-      a.saveHistory !== b.saveHistory
-    );
-  };
-
   const validateLocalSettings = (value: Settings) => {
     if (!value.downloadPath || !value.downloadPath.trim()) {
-      toast.error('下载保存路径不能为空');
+      toast.error(t('下载保存路径不能为空', 'Enter a download folder'));
+      return false;
+    }
+
+    if (!/^(?:[a-z]:[\\/]|\\\\|\/)/i.test(value.downloadPath.trim())) {
+      toast.error(t('请输入下载文件夹的绝对路径', 'Enter an absolute folder path'));
       return false;
     }
 
@@ -92,6 +82,7 @@ export function SettingsPanel({ appVersion, targetCookiePlatform, targetCookieUr
 
   // 显示关于信息
   const handleShowAbout = () => {
+    if (onShowAbout) return onShowAbout();
     toast.info('关于 VidFlow', {
       description: `VidFlow v${appVersion}\nElectron + Python FastAPI`,
       duration: 5000
@@ -144,14 +135,19 @@ export function SettingsPanel({ appVersion, targetCookiePlatform, targetCookieUr
   };
 
   // 获取存储信息
-  const fetchStorageInfo = async () => {
+  const fetchStorageInfo = useCallback(async () => {
+    const id = ++storageRequest.current;
+    setStorageError(false);
     try {
       const info = await invoke('get_storage_info');
-      setStorageInfo(info);
-    } catch (error) {
-      console.error('Failed to fetch storage info:', error);
+      if (id === storageRequest.current) setStorageInfo(info);
+    } catch {
+      if (id === storageRequest.current) {
+        setStorageError(true);
+        setStorageInfo(null);
+      }
     }
-  };
+  }, []);
 
   // 清理缓存
   const handleClearCache = async () => {
@@ -221,14 +217,27 @@ export function SettingsPanel({ appVersion, targetCookiePlatform, targetCookieUr
 
   // 加载存储信息
   useEffect(() => {
-    fetchStorageInfo();
-  }, []);
+    if (activeSettingsTab === 'advanced' && !loading) void fetchStorageInfo();
+  }, [activeSettingsTab, loading, fetchStorageInfo]);
 
   // 更新本地设置
   const updateSetting = <K extends keyof Settings>(key: K, value: Settings[K]) => {
-    setLocalSettings(prev => {
+    if (disabled) return;
+    setDraft(prev => {
       const next = { ...prev, [key]: value };
-      setHasChanges(computeHasChanges(next, settings));
+      if (key === 'autoSubtitle' && !value) next.autoTranslate = false;
+      const audio = (format: string) => format === 'mp3' || format === 'm4a';
+      if (key === 'defaultFormat') {
+        if (audio(String(value))) next.defaultQuality = 'audio';
+        else if (localSettings.defaultQuality === 'audio') next.defaultQuality = 'best';
+      }
+      if (key === 'defaultQuality') {
+        if (value === 'audio' && !audio(localSettings.defaultFormat)) next.defaultFormat = 'mp3';
+        if (value !== 'audio' && audio(localSettings.defaultFormat)) next.defaultFormat = 'mp4';
+      }
+      for (const field of Object.keys(next) as (keyof Settings)[]) {
+        if (next[field] === settings[field]) delete next[field];
+      }
       return next;
     });
   };
@@ -240,38 +249,18 @@ export function SettingsPanel({ appVersion, targetCookiePlatform, targetCookieUr
         return;
       }
 
-      const updates: Partial<Settings> = {};
-      if (localSettings.downloadPath !== settings.downloadPath) updates.downloadPath = localSettings.downloadPath;
-      if (localSettings.defaultQuality !== settings.defaultQuality) updates.defaultQuality = localSettings.defaultQuality;
-      if (localSettings.defaultFormat !== settings.defaultFormat) updates.defaultFormat = localSettings.defaultFormat;
-      if (localSettings.maxConcurrentDownloads !== settings.maxConcurrentDownloads) {
-        updates.maxConcurrentDownloads = localSettings.maxConcurrentDownloads;
-      }
-      if (localSettings.autoSubtitle !== settings.autoSubtitle) updates.autoSubtitle = localSettings.autoSubtitle;
-      if (localSettings.autoTranslate !== settings.autoTranslate) updates.autoTranslate = localSettings.autoTranslate;
-      if (localSettings.theme !== settings.theme) updates.theme = localSettings.theme;
-      if (localSettings.language !== settings.language) updates.language = localSettings.language;
-      if (localSettings.notifications !== settings.notifications) updates.notifications = localSettings.notifications;
-      if (localSettings.autoUpdate !== settings.autoUpdate) updates.autoUpdate = localSettings.autoUpdate;
-      if (localSettings.saveHistory !== settings.saveHistory) updates.saveHistory = localSettings.saveHistory;
       const autoUpdateChanged = localSettings.autoUpdate !== settings.autoUpdate;
 
-      setSaving(true);
-      await updateSettings(updates);
-      setHasChanges(false);
-      toast.success('设置已保存', {
+      await updateSettings(draft);
+      toast.success(t('设置已保存', 'Settings saved'), {
         description: autoUpdateChanged
           ? '配置已保存。自动更新偏好会在下次启动应用时生效'
           : '您的配置已成功保存到后端并生效'
       });
     } catch (error) {
-      setHasChanges(false);
       toast.error('保存设置失败', {
         description: error instanceof Error ? error.message : '请检查后端连接'
       });
-      setLocalSettings(settings);
-    } finally {
-      setSaving(false);
     }
   };
 
@@ -279,9 +268,8 @@ export function SettingsPanel({ appVersion, targetCookiePlatform, targetCookieUr
   const handleReset = async () => {
     try {
       await resetSettings();
-      setHasChanges(false);
       toast.info('设置已重置', {
-        description: '所有设置已恢复为默认值'
+        description: t('已恢复默认值，自动更新偏好下次启动生效', 'Defaults restored. Update preferences apply on next launch.')
       });
     } catch (error) {
       toast.error('重置设置失败', {
@@ -322,29 +310,29 @@ export function SettingsPanel({ appVersion, targetCookiePlatform, targetCookieUr
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
             <SettingsIcon className="size-5" />
-            <h2 className="text-xl font-semibold">系统设置</h2>
+            <h2 className="text-xl font-semibold">{t('系统设置', 'Settings')}</h2>
           </div>
           <div className="flex items-center gap-3">
             {hasChanges && (
               <span className="text-sm text-muted-foreground flex items-center gap-2">
                 <Bell className="size-4" />
-                有未保存的更改
+                {t('有未保存的更改', 'Unsaved changes')}
               </span>
             )}
-            <Button variant="outline" size="sm" onClick={handleReset}>
+            <Button variant="outline" size="sm" onClick={() => setConfirmReset(true)} disabled={disabled}>
               <RotateCcw className="size-4 mr-2" />
-              重置
+              {t('重置', 'Reset')}
             </Button>
-            <Button size="sm" onClick={handleSave} disabled={!hasChanges || saving}>
-              {saving ? (
+            <Button size="sm" onClick={handleSave} disabled={!hasChanges || disabled}>
+              {writing ? (
                 <>
                   <Loader2 className="size-4 mr-2 animate-spin" />
-                  保存中...
+                  {t('保存中...', 'Saving…')}
                 </>
               ) : (
                 <>
                   <Save className="size-4 mr-2" />
-                  保存设置
+                  {t('保存设置', 'Save settings')}
                 </>
               )}
             </Button>
@@ -352,40 +340,61 @@ export function SettingsPanel({ appVersion, targetCookiePlatform, targetCookieUr
         </div>
       </div>
 
+      <AlertDialog open={confirmReset} onOpenChange={setConfirmReset}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t('恢复默认设置？', 'Reset settings?')}</AlertDialogTitle>
+            <AlertDialogDescription>
+              {t('将重置应用配置并丢弃未保存的修改。已下载的文件、历史记录、工具和 Cookie 会保留。',
+                'This resets preferences and discards edits. Files, history, tools and cookies will be kept.')}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{t('取消', 'Cancel')}</AlertDialogCancel>
+            <AlertDialogAction onClick={handleReset} disabled={disabled}>{t('确认重置', 'Confirm reset')}</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+      {loading ? <p className="px-6 py-2" role="status">{t('正在加载设置…', 'Loading settings…')}</p> : error && (
+        <div role="alert" className="px-6 py-2 text-destructive">
+          {error} <Button variant="outline" size="sm" onClick={reload}>{t('重新加载设置', 'Reload settings')}</Button>
+        </div>
+      )}
+
       {/* Tabs */}
-      <Tabs value={activeSettingsTab} onValueChange={setActiveSettingsTab} className="flex-1 flex flex-col">
-        <TabsList className="w-full justify-start rounded-none border-b bg-transparent px-6 h-auto p-0">
+      <Tabs value={activeSettingsTab} onValueChange={setActiveSettingsTab} className="min-h-0 flex-1 flex flex-col">
+        <TabsList className="w-full overflow-x-auto justify-start rounded-none border-b bg-transparent px-6 h-auto p-0">
           <TabsTrigger
             value="download"
             className="rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent"
           >
-            下载设置
+            {t('下载设置', 'Downloads')}
           </TabsTrigger>
           <TabsTrigger
             value="appearance"
             className="rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent"
           >
-            外观设置
+            {t('外观设置', 'Appearance')}
           </TabsTrigger>
           <TabsTrigger
             value="advanced"
             className="rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent"
           >
-            高级设置
+            {t('高级设置', 'Advanced')}
           </TabsTrigger>
           <TabsTrigger
             value="tools"
             className="rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent"
           >
             <Wrench className="size-4 mr-2" />
-            工具管理
+            {t('工具管理', 'Tools')}
           </TabsTrigger>
           <TabsTrigger
             value="cookies"
             className="rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent"
           >
             <Cookie className="size-4 mr-2" />
-            Cookie 管理
+            {t('Cookie 管理', 'Cookies')}
           </TabsTrigger>
         </TabsList>
 
@@ -396,14 +405,14 @@ export function SettingsPanel({ appVersion, targetCookiePlatform, targetCookieUr
               <CardHeader>
                 <div className="flex items-center gap-2">
                   <Download className="size-5 text-primary" />
-                  <CardTitle>下载设置</CardTitle>
+                  <CardTitle>{t('下载设置', 'Downloads')}</CardTitle>
                 </div>
-                <CardDescription>配置下载相关的默认参数</CardDescription>
+                <CardDescription>{t('配置下载相关的默认参数', 'Defaults for new downloads')}</CardDescription>
               </CardHeader>
               <CardContent className="space-y-6">
                 {/* 下载路径 */}
                 <div className="space-y-2">
-                  <Label htmlFor="downloadPath">下载保存路径</Label>
+                  <Label htmlFor="downloadPath">{t('下载保存路径', 'Download folder')}</Label>
                   <div className="flex gap-2">
                     <div className="flex-1 relative">
                       <Input
@@ -412,23 +421,18 @@ export function SettingsPanel({ appVersion, targetCookiePlatform, targetCookieUr
                         onChange={(e) => updateSetting('downloadPath', e.target.value)}
                         placeholder="选择下载文件夹"
                         className="w-full pr-8"
-                        readOnly
+                        disabled={disabled}
                         title={localSettings.downloadPath || '未设置下载路径'}
                       />
-                      {localSettings.downloadPath && (
-                        <div className="absolute right-2 top-1/2 -translate-y-1/2">
-                          <span className="text-xs text-green-600 dark:text-green-400">✓</span>
-                        </div>
-                      )}
                     </div>
-                    <Button variant="outline" onClick={handleSelectFolder}>
+                    <Button variant="outline" onClick={handleSelectFolder} disabled={disabled}>
                       <FolderOpen className="size-4 mr-2" />
-                      浏览
+                      {t('浏览', 'Browse')}
                     </Button>
                   </div>
                   {!localSettings.downloadPath && (
                     <p className="text-xs text-amber-600 dark:text-amber-400">
-                      ⚠ 未设置（将使用系统默认下载文件夹）
+                      {t('请输入下载文件夹的绝对路径', 'Enter an absolute folder path')}
                     </p>
                   )}
                 </div>
@@ -437,8 +441,9 @@ export function SettingsPanel({ appVersion, targetCookiePlatform, targetCookieUr
 
                 {/* 默认质量 */}
                 <div className="space-y-2">
-                  <Label htmlFor="defaultQuality">默认视频质量</Label>
+                  <Label htmlFor="defaultQuality">{t('默认视频质量', 'Default quality')}</Label>
                   <Select
+                    disabled={disabled}
                     value={localSettings.defaultQuality}
                     onValueChange={(value) => updateSetting('defaultQuality', value)}
                   >
@@ -446,24 +451,27 @@ export function SettingsPanel({ appVersion, targetCookiePlatform, targetCookieUr
                       <SelectValue placeholder="选择默认画质" />
                     </SelectTrigger>
                     <SelectContent>
+                      <SelectItem value="best">{t('最佳质量', 'Best available')}</SelectItem>
+                      {localSettings.defaultQuality === '8k' && <SelectItem value="8k">8K</SelectItem>}
                       <SelectItem value="2160p">4K (2160p)</SelectItem>
                       <SelectItem value="1440p">2K (1440p)</SelectItem>
                       <SelectItem value="1080p">Full HD (1080p)</SelectItem>
                       <SelectItem value="720p">HD (720p)</SelectItem>
                       <SelectItem value="480p">SD (480p)</SelectItem>
-                      <SelectItem value="360p">低质量 (360p)</SelectItem>
-                      <SelectItem value="audio">仅音频</SelectItem>
+                      <SelectItem value="360p">{t('低质量 (360p)', 'Low (360p)')}</SelectItem>
+                      <SelectItem value="audio">{t('仅音频', 'Audio only')}</SelectItem>
                     </SelectContent>
                   </Select>
                   <p className="text-xs text-muted-foreground">
-                    新建下载任务时的默认质量选项
+                    {t('新建下载任务时的默认质量选项', 'Quality for new downloads')}
                   </p>
                 </div>
 
                 {/* 默认格式 */}
                 <div className="space-y-2">
-                  <Label htmlFor="defaultFormat">默认文件格式</Label>
+                  <Label htmlFor="defaultFormat">{t('默认文件格式', 'Default file format')}</Label>
                   <Select
+                    disabled={disabled}
                     value={localSettings.defaultFormat}
                     onValueChange={(value) => updateSetting('defaultFormat', value)}
                   >
@@ -471,15 +479,15 @@ export function SettingsPanel({ appVersion, targetCookiePlatform, targetCookieUr
                       <SelectValue placeholder="选择默认格式" />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="mp4">MP4 (推荐)</SelectItem>
+                      <SelectItem value="mp4">{t('MP4 (推荐)', 'MP4 (recommended)')}</SelectItem>
                       <SelectItem value="mkv">MKV</SelectItem>
                       <SelectItem value="webm">WebM</SelectItem>
-                      <SelectItem value="mp3">MP3 (音频)</SelectItem>
-                      <SelectItem value="m4a">M4A (音频)</SelectItem>
+                      <SelectItem value="mp3">{t('MP3 (音频)', 'MP3 (audio)')}</SelectItem>
+                      <SelectItem value="m4a">{t('M4A (音频)', 'M4A (audio)')}</SelectItem>
                     </SelectContent>
                   </Select>
                   <p className="text-xs text-muted-foreground">
-                    下载视频时使用的默认容器格式
+                    {t('下载视频时使用的默认容器格式', 'Default container for downloads')}
                   </p>
                 </div>
 
@@ -488,11 +496,13 @@ export function SettingsPanel({ appVersion, targetCookiePlatform, targetCookieUr
                 {/* 并发下载数 */}
                 <div className="space-y-3">
                   <div className="flex items-center justify-between">
-                    <Label htmlFor="maxConcurrent">最大并发下载数</Label>
+                    <Label htmlFor="maxConcurrent">{t('最大并发下载数', 'Concurrent downloads')}</Label>
                     <Badge variant="secondary">{localSettings.maxConcurrentDownloads}</Badge>
                   </div>
                   <Slider
                     id="maxConcurrent"
+                    disabled={disabled}
+                    aria-label={t('最大并发下载数', 'Concurrent downloads')}
                     min={1}
                     max={10}
                     step={1}
@@ -501,8 +511,32 @@ export function SettingsPanel({ appVersion, targetCookiePlatform, targetCookieUr
                     className="w-full"
                   />
                   <p className="text-xs text-muted-foreground">
-                    同时进行的下载任务数量 (1-10)
+                    {t('同时进行的下载任务数量 (1-10)', 'Number of simultaneous downloads (1–10)')}
                   </p>
+                </div>
+                <Separator />
+                <div className="flex items-center justify-between gap-4">
+                  <div className="space-y-1">
+                    <Label htmlFor="autoSubtitle">{t('下载完成后自动生成字幕', 'Generate subtitles after download')}</Label>
+                    <p className="text-xs text-muted-foreground">
+                      {t('需要安装 AI 工具。字幕任务单独记录，SRT 文件保存到媒体旁的 subtitles 文件夹。',
+                        'Requires AI tools. Subtitle tasks have their own history. SRT files go in the subtitles folder next to the media.')}
+                    </p>
+                  </div>
+                  <Switch id="autoSubtitle" disabled={disabled} checked={localSettings.autoSubtitle}
+                    onCheckedChange={checked => updateSetting('autoSubtitle', checked)} />
+                </div>
+                <div className="flex items-center justify-between gap-4">
+                  <div className="space-y-1">
+                    <Label htmlFor="autoTranslate">{t('自动翻译字幕', 'Translate subtitles automatically')}</Label>
+                    <p className="text-xs text-muted-foreground">
+                      {t('开启后将字幕文本发送到 Google 翻译或 MyMemory，默认译为中文。',
+                        'Sends subtitle text to Google Translate or MyMemory. The default target is Chinese.')}
+                    </p>
+                  </div>
+                  <Switch id="autoTranslate" disabled={disabled || !localSettings.autoSubtitle}
+                    checked={localSettings.autoSubtitle && localSettings.autoTranslate}
+                    onCheckedChange={checked => updateSetting('autoTranslate', checked)} />
                 </div>
               </CardContent>
             </Card>
@@ -515,21 +549,21 @@ export function SettingsPanel({ appVersion, targetCookiePlatform, targetCookieUr
               <CardHeader>
                 <div className="flex items-center gap-2">
                   <Palette className="size-5 text-primary" />
-                  <CardTitle>外观设置</CardTitle>
+                  <CardTitle>{t('外观设置', 'Appearance')}</CardTitle>
                 </div>
-                <CardDescription>自定义应用外观和主题</CardDescription>
+                <CardDescription>{t('自定义应用外观和主题', 'Customize the application theme')}</CardDescription>
               </CardHeader>
               <CardContent className="space-y-6">
                 <div className="space-y-2">
-                  <Label>主题</Label>
-                  <Select value={localSettings.theme} onValueChange={(value) => updateSetting('theme', value as any)}>
-                    <SelectTrigger>
+                  <Label htmlFor="theme">{t('主题', 'Theme')}</Label>
+                  <Select disabled={disabled} value={localSettings.theme} onValueChange={(value) => updateSetting('theme', value)}>
+                    <SelectTrigger id="theme">
                       <SelectValue placeholder="选择主题" />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="light">浅色</SelectItem>
-                      <SelectItem value="dark">深色</SelectItem>
-                      <SelectItem value="auto">跟随系统</SelectItem>
+                      <SelectItem value="light">{t('浅色', 'Light')}</SelectItem>
+                      <SelectItem value="dark">{t('深色', 'Dark')}</SelectItem>
+                      <SelectItem value="auto">{t('跟随系统', 'System')}</SelectItem>
                     </SelectContent>
                   </Select>
                 </div>
@@ -537,9 +571,9 @@ export function SettingsPanel({ appVersion, targetCookiePlatform, targetCookieUr
                 <Separator />
 
                 <div className="space-y-2">
-                  <Label>语言</Label>
-                  <Select value={localSettings.language} onValueChange={(value) => updateSetting('language', value)}>
-                    <SelectTrigger>
+                  <Label htmlFor="language">{t('语言', 'Language')}</Label>
+                  <Select disabled={disabled} value={localSettings.language} onValueChange={(value) => updateSetting('language', value)}>
+                    <SelectTrigger id="language">
                       <SelectValue placeholder="选择语言" />
                     </SelectTrigger>
                     <SelectContent>
@@ -547,6 +581,9 @@ export function SettingsPanel({ appVersion, targetCookiePlatform, targetCookieUr
                       <SelectItem value="en">English</SelectItem>
                     </SelectContent>
                   </Select>
+                  <p className="text-xs text-muted-foreground">
+                    {t('英文适用于侧栏导航和基础设置，其他页面仍使用中文。', 'English covers navigation and basic settings. Other pages remain in Chinese.')}
+                  </p>
                 </div>
               </CardContent>
             </Card>
@@ -560,19 +597,20 @@ export function SettingsPanel({ appVersion, targetCookiePlatform, targetCookieUr
               <CardHeader>
                 <div className="flex items-center gap-2">
                   <Sliders className="size-5 text-primary" />
-                  <CardTitle>高级设置</CardTitle>
+                  <CardTitle>{t('高级设置', 'Advanced')}</CardTitle>
                 </div>
-                <CardDescription>高级功能和系统选项</CardDescription>
+                <CardDescription>{t('高级功能和系统选项', 'Application preferences and storage')}</CardDescription>
               </CardHeader>
               <CardContent className="space-y-6">
                 <div className="flex items-center justify-between">
                   <div className="space-y-0.5">
-                    <Label>桌面通知</Label>
+                    <Label htmlFor="notifications">{t('桌面通知', 'Desktop notifications')}</Label>
                     <p className="text-sm text-muted-foreground">
-                      任务完成时显示系统通知
+                      {t('任务完成时显示系统通知', 'Show a desktop notification when a task finishes')}
                     </p>
                   </div>
                   <Switch
+                    disabled={disabled}
                     id="notifications"
                     checked={localSettings.notifications}
                     onCheckedChange={(checked) => updateSetting('notifications', checked)}
@@ -583,12 +621,13 @@ export function SettingsPanel({ appVersion, targetCookiePlatform, targetCookieUr
 
                 <div className="flex items-center justify-between">
                   <div className="space-y-0.5">
-                    <Label>自动更新</Label>
+                    <Label htmlFor="autoUpdate">{t('自动更新', 'Automatic update checks')}</Label>
                     <p className="text-sm text-muted-foreground">
-                      启动后自动检查 GitHub Releases，发现新版本后提示下载；修改后下次启动生效
+                      {t('启动后自动检查 GitHub Releases，发现新版本后提示下载；修改后下次启动生效', 'Check GitHub Releases on startup and offer downloads. Changes apply on next launch.')}
                     </p>
                   </div>
                   <Switch
+                    disabled={disabled}
                     id="autoUpdate"
                     checked={localSettings.autoUpdate}
                     onCheckedChange={(checked) => updateSetting('autoUpdate', checked)}
@@ -600,9 +639,9 @@ export function SettingsPanel({ appVersion, targetCookiePlatform, targetCookieUr
                 <div className="rounded-lg border p-4 bg-muted/30">
                   <div className="flex items-center justify-between gap-4">
                     <div className="space-y-1">
-                      <Label>应用更新</Label>
+                      <Label>{t('应用更新', 'Application updates')}</Label>
                       <p className="text-sm text-muted-foreground">
-                        当前版本 v{appVersion}。支持后台静默下载，完成后只提示重启。
+                        {t('当前版本', 'Current version')} v{appVersion}{t('。发现更新后可选择下载，完成后提示重启。', '. Choose whether to download and restart.')}
                       </p>
                     </div>
                     <Button
@@ -613,12 +652,12 @@ export function SettingsPanel({ appVersion, targetCookiePlatform, targetCookieUr
                       {checkingAppUpdates ? (
                         <>
                           <Loader2 className="size-4 mr-2 animate-spin" />
-                          检查中...
+                          {t('检查中...', 'Checking…')}
                         </>
                       ) : (
                         <>
                           <Download className="size-4 mr-2" />
-                          检查新版本
+                          {t('检查新版本', 'Check for updates')}
                         </>
                       )}
                     </Button>
@@ -629,12 +668,13 @@ export function SettingsPanel({ appVersion, targetCookiePlatform, targetCookieUr
 
                 <div className="flex items-center justify-between">
                   <div className="space-y-0.5">
-                    <Label>保存下载历史</Label>
+                    <Label htmlFor="saveHistory">{t('保存下载历史', 'Save download history')}</Label>
                     <p className="text-sm text-muted-foreground">
-                      记录所有下载任务的历史记录
+                      {t('关闭后新建的任务结束时会移除记录，已有历史不变。', 'When off, new tasks are removed when they finish. Existing history is kept.')}
                     </p>
                   </div>
                   <Switch
+                    disabled={disabled}
                     id="saveHistory"
                     checked={localSettings.saveHistory}
                     onCheckedChange={(checked) => updateSetting('saveHistory', checked)}
@@ -645,7 +685,7 @@ export function SettingsPanel({ appVersion, targetCookiePlatform, targetCookieUr
 
                 {/* 存储信息 */}
                 <div className="space-y-3">
-                  <Label>存储管理</Label>
+                  <Label>{t('存储管理', 'Storage')}</Label>
                   {storageInfo ? (
                     <>
                       {(() => {
@@ -653,14 +693,14 @@ export function SettingsPanel({ appVersion, targetCookiePlatform, targetCookieUr
                         return (
                           <div className="rounded-lg border p-3 space-y-3 bg-muted/30">
                             <div className="flex justify-between text-sm">
-                              <span className="text-muted-foreground">总占用</span>
+                              <span className="text-muted-foreground">{t('总占用', 'Total')}</span>
                               <span className="font-medium">{storageInfo.total_size || '0 B'}</span>
                             </div>
 
                             <div className="space-y-2">
                               <div className="space-y-1">
                                 <div className="flex justify-between text-xs">
-                                  <span className="text-muted-foreground">数据库</span>
+                                  <span className="text-muted-foreground">{t('数据库', 'Database')}</span>
                                   <span className="font-medium">{storageInfo.database_size || '0 B'}</span>
                                 </div>
                                 <Progress value={m.databasePct} className="h-2" />
@@ -668,7 +708,7 @@ export function SettingsPanel({ appVersion, targetCookiePlatform, targetCookieUr
 
                               <div className="space-y-1">
                                 <div className="flex justify-between text-xs">
-                                  <span className="text-muted-foreground">缓存</span>
+                                  <span className="text-muted-foreground">{t('缓存', 'Cache')}</span>
                                   <span className="font-medium">{storageInfo.cache_size || '0 B'}</span>
                                 </div>
                                 <Progress value={m.cachePct} className="h-2" />
@@ -676,7 +716,7 @@ export function SettingsPanel({ appVersion, targetCookiePlatform, targetCookieUr
 
                               <div className="space-y-1">
                                 <div className="flex justify-between text-xs">
-                                  <span className="text-muted-foreground">日志</span>
+                                  <span className="text-muted-foreground">{t('日志', 'Logs')}</span>
                                   <span className="font-medium">{storageInfo.logs_size || '0 B'}</span>
                                 </div>
                                 <Progress value={m.logsPct} className="h-2" />
@@ -684,16 +724,21 @@ export function SettingsPanel({ appVersion, targetCookiePlatform, targetCookieUr
                             </div>
 
                             <div className="flex justify-between text-sm">
-                              <span className="text-muted-foreground">下载历史</span>
-                              <span className="font-medium">{storageInfo.download_history_count || 0} 条记录</span>
+                              <span className="text-muted-foreground">{t('下载历史', 'Download history')}</span>
+                              <span className="font-medium">{storageInfo.download_history_count || 0} {t('条记录', 'records')}</span>
                             </div>
                           </div>
                         );
                       })()}
                     </>
+                  ) : storageError ? (
+                    <div role="alert" className="flex items-center justify-between text-sm">
+                      {t('存储信息读取失败', 'Storage information unavailable')}
+                      <Button variant="outline" size="sm" onClick={fetchStorageInfo}>{t('重试', 'Retry')}</Button>
+                    </div>
                   ) : (
                     <div className="flex justify-between text-sm">
-                      <span className="text-muted-foreground">加载中...</span>
+                      <span className="text-muted-foreground">{t('加载中...', 'Loading…')}</span>
                     </div>
                   )}
                   <Button
@@ -705,12 +750,12 @@ export function SettingsPanel({ appVersion, targetCookiePlatform, targetCookieUr
                     {clearingCache ? (
                       <>
                         <Loader2 className="size-4 mr-2 animate-spin" />
-                        清理中...
+                        {t('清理中...', 'Clearing…')}
                       </>
                     ) : (
                       <>
                         <Shield className="size-4 mr-2" />
-                        清理缓存
+                        {t('清理缓存', 'Clear cache')}
                       </>
                     )}
                   </Button>
@@ -731,6 +776,7 @@ export function SettingsPanel({ appVersion, targetCookiePlatform, targetCookieUr
         <TabsContent value="cookies" className="flex-1 overflow-auto data-[state=inactive]:hidden" forceMount>
           <div className="p-6 max-w-6xl" data-tab="cookies">
             <CookieManager
+              active={activeSettingsTab === 'cookies'}
               onCookieUpdate={fetchStorageInfo}
               targetPlatform={targetCookiePlatform}
               targetUrl={targetCookieUrl}
@@ -747,7 +793,7 @@ export function SettingsPanel({ appVersion, targetCookiePlatform, targetCookieUr
             VidFlow v{appVersion} • Electron + Python FastAPI
           </p>
           <div className="flex gap-2">
-            <Button variant="ghost" size="sm" onClick={handleShowAbout}>关于</Button>
+            <Button variant="ghost" size="sm" onClick={handleShowAbout}>{t('关于', 'About')}</Button>
           </div>
         </div>
       </div>

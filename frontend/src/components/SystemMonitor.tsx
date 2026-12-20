@@ -47,7 +47,7 @@ export function SystemMonitor() {
     active_tasks: 0,
     queue_size: 0,
     total_downloads: 0,
-    backend_status: 'online',
+    backend_status: 'offline',
     uptime: '0h 0m'
   });
 
@@ -58,12 +58,11 @@ export function SystemMonitor() {
   const fetchSystemInfo = async () => {
     try {
       const info = await invoke('get_system_info');
-      if (info && typeof info === 'object') {
-        setSystemInfo(info as SystemInfo);
-      }
+      if (!info || typeof info !== 'object') throw new Error('系统信息不可用');
+      setSystemInfo(info as SystemInfo);
     } catch (error) {
       console.error('获取系统信息失败', error);
-      toast.error('加载失败', { description: '无法获取系统信息' });
+      setSystemInfo(prev => ({ ...prev, backend_status: 'offline' }));
     } finally {
       setLoading(false);
     }
@@ -125,6 +124,7 @@ export function SystemMonitor() {
       </div>
 
       {/* Backend Status */}
+      {loading ? <p>正在检查后端服务…</p> : (
       <Card className={systemInfo.backend_status === 'online' ? 'border-green-500' : 'border-red-500'}>
         <CardHeader>
           <div className="flex items-center justify-between">
@@ -142,13 +142,15 @@ export function SystemMonitor() {
                 {systemInfo.backend_status === 'online' ? '在线' : '离线'}
               </Badge>
               <p className="text-sm text-muted-foreground mt-1">
-                运行时间: {systemInfo.uptime}
+                {systemInfo.backend_status === 'online' ? `运行时间: ${systemInfo.uptime}` : '系统信息不可用'}
               </p>
             </div>
           </div>
         </CardHeader>
       </Card>
+      )}
 
+      {systemInfo.backend_status === 'online' && <>
       {/* System Resources */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         {/* CPU Usage */}
@@ -434,6 +436,7 @@ export function SystemMonitor() {
           )}
         </CardContent>
       </Card>
+      </>}
     </div>
   );
 }

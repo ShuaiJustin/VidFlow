@@ -27,7 +27,8 @@ import {
 export default function BurnSubtitle() {
   const [videoPath, setVideoPath] = useState('');
   const [subtitlePath, setSubtitlePath] = useState('');
-  const [outputPath, setOutputPath] = useState('');
+  const [customOutput, setCustomOutput] = useState('');
+  const outputPath = customOutput || (videoPath ? videoPath.replace(/\.[^./\\]+$/, '') + '_subtitled.mp4' : '');
   const [isBurning, setIsBurning] = useState(false);
   const { burnTasks: tasks, refreshBurns } = useTaskProgress();
 
@@ -44,15 +45,8 @@ export default function BurnSubtitle() {
         ]
       });
       if (result) {
+        if (result !== videoPath) setCustomOutput('');
         setVideoPath(result);
-        // 自动设置输出路径
-        if (!outputPath) {
-          const pathParts = result.split(/[\\/]/);
-          const fileName = pathParts.pop() || '';
-          const fileNameWithoutExt = fileName.replace(/\.[^/.]+$/, '');
-          const dir = pathParts.join('\\');
-          setOutputPath(`${dir}\\${fileNameWithoutExt}_subtitled.mp4`);
-        }
       }
     } catch (error) {
       console.error('选择视频失败:', error);
@@ -97,7 +91,7 @@ export default function BurnSubtitle() {
         ]
       });
       if (result) {
-        setOutputPath(result);
+        setCustomOutput(result);
       }
     } catch (error) {
       console.error('选择输出路径失败:', error);
@@ -128,7 +122,7 @@ export default function BurnSubtitle() {
       // 重置表单
       setVideoPath('');
       setSubtitlePath('');
-      setOutputPath('');
+      setCustomOutput('');
 
       // 刷新任务列表
       await refreshBurns();
@@ -157,9 +151,7 @@ export default function BurnSubtitle() {
   // 打开输出文件夹
   const handleOpenOutputFolder = async (outputPath: string) => {
     try {
-      const pathParts = outputPath.split(/[\\/]/);
-      pathParts.pop();
-      const folder = pathParts.join('\\');
+      const folder = outputPath.slice(0, Math.max(outputPath.lastIndexOf('/'), outputPath.lastIndexOf('\\')) + 1);
       await invoke('open_folder', { path: folder });
     } catch (error) {
       toast.error('打开文件夹失败', {
@@ -327,7 +319,7 @@ export default function BurnSubtitle() {
               <li>• 支持格式：SRT, VTT, ASS, SSA 字幕文件</li>
               <li>• 烧录后字幕将永久显示在视频画面上</li>
               <li>• 处理时间取决于视频长度（约 1-5 分钟/10 分钟视频）</li>
-              <li>• 原视频不会被修改，会生成新的视频文件</li>
+              <li>• 保留原视频，输出文件重名时自动添加序号</li>
             </ul>
           </div>
 

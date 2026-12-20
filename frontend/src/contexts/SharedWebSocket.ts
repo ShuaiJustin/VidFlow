@@ -31,7 +31,9 @@ const connect = () => {
     return;
   }
 
-  const apiUrl = getApiBaseUrl();
+  // 浏览器的 HTTP 请求经同源代理转发。桌面端仍等待动态后端端口。
+  const sameOrigin = !window.electron && /^https?:$/.test(window.location.protocol);
+  const apiUrl = getApiBaseUrl() || (sameOrigin ? window.location.origin : '');
   if (!apiUrl) {
     scheduleReconnect(1500);
     return;

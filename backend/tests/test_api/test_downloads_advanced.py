@@ -69,6 +69,7 @@ class TestDownloadsAPIFormats:
                 # 应该返回200或422（URL验证失败）
                 assert response.status_code in [
                     status.HTTP_200_OK,
+                    status.HTTP_400_BAD_REQUEST,  # 可操作的获取失败
                     422,
                     status.HTTP_500_INTERNAL_SERVER_ERROR
                 ]
@@ -85,6 +86,7 @@ class TestDownloadsAPIFormats:
         # 无论成功或失败，都应该有响应
         assert response.status_code in [
             status.HTTP_200_OK,
+            status.HTTP_400_BAD_REQUEST,  # 可操作的获取失败
             422,
             status.HTTP_500_INTERNAL_SERVER_ERROR
         ]
@@ -191,4 +193,4 @@ class TestDownloadsAPIValidation:
                 json={"url": "ftp://example.com/video"}
             )
 
-        assert response.status_code in [422, status.HTTP_500_INTERNAL_SERVER_ERROR]
+        assert response.status_code == 422

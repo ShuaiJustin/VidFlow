@@ -11,7 +11,7 @@ import yt_dlp
 
 from src.core.tool_manager import get_tool_manager
 from src.core.cookie_storage import cookiefile_for_ytdlp
-from .base_downloader import BaseDownloader
+from .base_downloader import BaseDownloader, detect_platform
 from .proxy_config import get_ydl_proxy_opts
 
 logger = logging.getLogger(__name__)
@@ -27,8 +27,7 @@ class VimeoDownloader(BaseDownloader):
     @staticmethod
     def supports_url(url: str) -> bool:
         """检查是否支持该URL"""
-        url_lower = url.lower()
-        return 'vimeo.com' in url_lower or 'player.vimeo.com' in url_lower
+        return detect_platform(url) == 'vimeo'
 
     def _get_vimeo_ydl_opts(self) -> dict:
         """获取 Vimeo 优化的 yt-dlp 配置"""
@@ -134,14 +133,8 @@ class VimeoDownloader(BaseDownloader):
             output_path = output_path or str(self.output_dir)
 
             # 处理输出格式
-            output_format: Optional[str] = None
-            if format_id:
-                fid = str(format_id).strip().lower()
-                if fid in ('mp4', 'mkv', 'webm', 'mp3'):
-                    output_format = fid
-
-            format_quality = 'audio' if output_format == 'mp3' else quality
-            merge_format = output_format if output_format in ('mp4', 'mkv', 'webm') else 'mp4'
+            output_format = (format_id or '').strip().lower()
+            format_quality = 'audio' if output_format in ('mp3', 'm4a') else quality
 
             ydl_opts = self._get_vimeo_ydl_opts()
             ydl_opts.update({
@@ -150,7 +143,7 @@ class VimeoDownloader(BaseDownloader):
                 'quiet': False,
                 'no_warnings': False,
                 'progress_hooks': [],
-                'merge_output_format': merge_format,
+                'merge_output_format': 'mp4',
                 # 网络优化
                 'concurrent_fragment_downloads': 4,
                 'http_chunk_size': 10485760,
@@ -162,14 +155,7 @@ class VimeoDownloader(BaseDownloader):
             if ffmpeg_path:
                 ydl_opts['ffmpeg_location'] = str(Path(ffmpeg_path).parent)
 
-            # 音频提取
-            if output_format == 'mp3':
-                ydl_opts.pop('merge_output_format', None)
-                ydl_opts['postprocessors'] = [{
-                    'key': 'FFmpegExtractAudio',
-                    'preferredcodec': 'mp3',
-                    'preferredquality': '0',
-                }]
+            self._configure_output(ydl_opts, output_format)
 
             # 获取 Cookie
             cookie_path = self._get_vimeo_cookie_path()
@@ -179,7 +165,7 @@ class VimeoDownloader(BaseDownloader):
             if task_id:
                 try:
                     from src.core.download_queue import get_download_queue
-                    cancel_checker = get_download_queue()
+                    cancel_checker = get_download_queue().stop_checker(task_id)
                 except Exception:
                     pass
 
@@ -197,7 +183,7 @@ class VimeoDownloader(BaseDownloader):
                 }
 
                 def progress_hook(d):
-                    if cancel_checker and task_id and cancel_checker.is_task_cancelled_sync(task_id):
+                    if cancel_checker and cancel_checker():
                         raise Exception("Download cancelled by user")
 
                     if d['status'] == 'downloading':
@@ -271,9 +257,8 @@ class VimeoDownloader(BaseDownloader):
                     info = ydl.extract_info(url, download=True)
                     return {
                         'title': info.get('title', 'Unknown'),
-                        'filename': ydl.prepare_filename(info),
+                        **self._downloaded_file(ydl, info),
                         'duration': info.get('duration', 0),
-                        'filesize': info.get('filesize', 0),
                     }
 
             with cookiefile_for_ytdlp(cookie_path) as ytdlp_cookie_path:

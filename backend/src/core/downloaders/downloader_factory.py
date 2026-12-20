@@ -3,8 +3,7 @@
 根据URL自动选择合适的下载器
 """
 import logging
-from typing import Optional
-from .base_downloader import BaseDownloader
+from .base_downloader import BaseDownloader, detect_platform
 from .youtube_downloader import YoutubeDownloader
 from .bilibili_downloader import BilibiliDownloader
 from .douyin_downloader import DouyinDownloader
@@ -109,47 +108,4 @@ class DownloaderFactory:
         logger.info("Created GenericDownloader for smart fallback (with cookie)")
         return downloader
 
-    @classmethod
-    def detect_platform(cls, url: str) -> str:
-        """
-        检测URL对应的平台
-
-        Args:
-            url: 视频链接
-
-        Returns:
-            平台名称
-        """
-        url_lower = url.lower()
-
-        if 'youtube.com' in url_lower or 'youtu.be' in url_lower:
-            return 'youtube'
-        elif 'bilibili.com' in url_lower or 'b23.tv' in url_lower:
-            return 'bilibili'
-        # ✅ 先检查 TikTok，再检查 Douyin（避免误匹配）
-        elif 'tiktok.com' in url_lower:
-            return 'tiktok'
-        elif 'douyin.com' in url_lower or 'v.douyin.com' in url_lower:
-            return 'douyin'
-        elif 'weixin' in url_lower or 'qq.com/channels' in url_lower:
-            return 'weixin'
-        elif 'xiaohongshu.com' in url_lower or 'xhslink.com' in url_lower:
-            return 'xiaohongshu'
-        elif 'xinpianchang.com' in url_lower:
-            return 'xinpianchang'
-        elif 'v.qq.com' in url_lower:
-            return 'tencent'
-        elif 'youku.com' in url_lower:
-            return 'youku'
-        elif 'iqiyi.com' in url_lower:
-            return 'iqiyi'
-        elif 'vimeo.com' in url_lower or 'player.vimeo.com' in url_lower:
-            return 'vimeo'
-        elif 'twitter.com' in url_lower or 'x.com' in url_lower:
-            return 'twitter'
-        elif 'instagram.com' in url_lower:
-            return 'instagram'
-        elif 'facebook.com' in url_lower:
-            return 'facebook'
-        else:
-            return 'generic'
+    detect_platform = staticmethod(detect_platform)

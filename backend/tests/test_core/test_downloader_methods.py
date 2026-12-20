@@ -87,7 +87,7 @@ class TestDownloaderPaths:
 
     def test_output_dir_name(self, downloader):
         """测试输出目录名称"""
-        assert downloader.output_dir.name == "downloads"
+        assert downloader.output_dir.name == "VidFlow"  # 系统下载目录下的 VidFlow 文件夹
 
     def test_output_dir_writable(self, downloader):
         """测试输出目录可写"""

@@ -158,20 +158,65 @@ test('Windows update starts the verified NSIS installer and exits without server
   const f = desktopFixture(t, 'win32', 'x64');
   await f.updater.checkForUpdates(); await f.updater.downloadUpdate();
   assert.equal((await f.updater.quitAndInstall()).manualInstall, false);
-  assert.equal(f.spawned.length, 1); assert.equal(f.spawned[0].args[0], '/S');
+  assert.equal(f.spawned.length, 1);
+  assert.deepEqual([...f.spawned[0].args], ['/S', '--updated', '--force-run']);
   assert.equal(f.quits(), 1); assert.equal(f.opened.length, 0);
   f.updater.currentVersion = '1.1.0';
   assert.equal(await f.updater.confirmUpdateHealth(), true);
   assert.equal(fs.existsSync(f.updater.pendingInstallPath), false);
 });
 
+test('checking the same release again restores the install action without another download', async (t) => {
+  const f = desktopFixture(t, 'win32', 'x64');
+  await f.updater.checkForUpdates();
+  await f.updater.downloadUpdate();
+  const events = [];
+  f.updater.on('update-available', () => events.push('available'));
+  f.updater.on('update-downloaded', info => events.push(info.version));
+  await f.updater.checkForUpdates();
+  assert.deepEqual(events, ['available', '1.1.0']);
+  assert.equal(f.downloads.length, 1);
+});
+
+test('a deleted installer requires a new download before retrying', async (t) => {
+  const f = desktopFixture(t, 'win32', 'x64');
+  await f.updater.checkForUpdates();
+  await f.updater.downloadUpdate();
+  fs.unlinkSync(f.updater.downloadedFilePath);
+  await assert.rejects(f.updater.quitAndInstall(), { requiresDownload: true });
+  await assert.rejects(f.updater.quitAndInstall(), { requiresDownload: true });
+  assert.equal(f.spawned.length, 0);
+  await f.updater.downloadUpdate();
+  await f.updater.quitAndInstall();
+  assert.equal(f.spawned.length, 1);
+});
+
 test('rejects an installer modified after download and a release withdrawn before install', async (t) => {
   for (const change of ['file', 'release']) {
     const f = desktopFixture(t, 'darwin', 'arm64');
     await f.updater.checkForUpdates(); await f.updater.downloadUpdate();
+    let withdrawn = false;
+    f.updater.on('update-not-available', () => { withdrawn = true; });
     if (change === 'file') fs.writeFileSync(f.updater.downloadedFilePath, Buffer.alloc(42, 66));
     else f.release.assets = [];
-    await assert.rejects(f.updater.quitAndInstall(), /integrity|No update/);
+    await assert.rejects(f.updater.quitAndInstall(), change === 'file'
+      ? { requiresDownload: true, message: /integrity/ }
+      : /No update/);
     assert.equal(f.quits(), 0); assert.equal(f.opened.length, 0);
+    assert.equal(f.updater.downloadedFilePath, null);
+    assert.equal(withdrawn, change === 'release');
   }
+});
+
+test('failed recheck clears a previously offered install action', async (t) => {
+  const f = desktopFixture(t, 'win32', 'x64');
+  await f.updater.checkForUpdates();
+  await f.updater.downloadUpdate();
+  let cleared = false;
+  f.updater.on('update-not-available', () => { cleared = true; });
+  f.updater.http.get = async () => { throw new Error('offline'); };
+  await assert.rejects(f.updater.checkForUpdates(), /offline/);
+  assert.equal(cleared, true);
+  assert.equal(f.updater.updateInfo, null);
+  assert.equal(f.spawned.length, 0);
 });

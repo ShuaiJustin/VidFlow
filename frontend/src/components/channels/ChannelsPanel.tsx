@@ -29,6 +29,7 @@ import { useChannelsSniffer } from '../../hooks/useChannelsSniffer';
 import { SnifferControl } from './SnifferControl';
 import { VideoList } from './VideoList';
 import { DownloadTaskList } from './DownloadTaskList';
+import { DeleteTaskDialog } from '../DeleteTaskDialog';
 import { DriverInstallDialog } from './DriverInstallDialog';
 import { CertificateDialog } from './CertificateDialog';
 import { ProcessSelector } from './ProcessSelector';
@@ -107,6 +108,7 @@ export const ChannelsPanel: React.FC = () => {
   const [configDraft, setConfigDraft] = React.useState<ChannelsConfigUpdateRequest>({});
   const [captureConfigDraft, setCaptureConfigDraft] = React.useState<CaptureConfigUpdateRequest>({});
   const [downloadTasks, setDownloadTasks] = React.useState<any[]>([]);
+  const [pendingDeleteTaskId, setPendingDeleteTaskId] = React.useState<string | null>(null);
   // 默认使用透明捕获模式（WinDivert），因为 explicit 代理模式下
   // WeChatAppEx.exe 的 HTTP/2 连接复用会导致后续视频请求绕过代理。
   // 透明模式在 OS 层拦截所有目标进程流量，不受连接状态影响。
@@ -220,7 +222,8 @@ export const ChannelsPanel: React.FC = () => {
    */
   const handleCancelTask = async (taskId: string) => {
     try {
-      await invoke('channels_cancel_download', { task_id: taskId });
+      const res = await invoke('channels_cancel_download', { task_id: taskId });
+      if (!res?.success) throw new Error(res?.message || '任务取消失败');
       toast.success('任务已取消');
       fetchDownloadTasks();
     } catch (err: any) {
@@ -232,9 +235,17 @@ export const ChannelsPanel: React.FC = () => {
    * 删除下载任务
    */
   const handleDeleteTask = async (taskId: string) => {
+    setPendingDeleteTaskId(taskId);
+  };
+
+  const confirmDeleteTask = async (deleteFile: boolean) => {
+    const taskId = pendingDeleteTaskId;
+    setPendingDeleteTaskId(null);
+    if (!taskId) return;
     try {
-      const res: any = await invoke('channels_delete_download_task', { task_id: taskId });
-      toast.success(res?.message || '任务已删除');
+      const res: any = await invoke('channels_delete_download_task', { task_id: taskId, delete_file: deleteFile });
+      if (!res?.success) throw new Error(res?.message || '任务删除失败');
+      toast.success(res.message || '任务已删除');
       fetchDownloadTasks();
     } catch (err: any) {
       toast.error('删除失败', { description: err.message });
@@ -672,6 +683,14 @@ export const ChannelsPanel: React.FC = () => {
         onRefresh={fetchDriverStatus}
         onRequestAdmin={requestAdminRestart}
       />
+      <DeleteTaskDialog
+        open={pendingDeleteTaskId !== null}
+        onOpenChange={(open) => !open && setPendingDeleteTaskId(null)}
+        titles={downloadTasks.filter(t => t.task_id === pendingDeleteTaskId).map(t => t.title || t.task_id)}
+        completedCount={downloadTasks.some(t => t.task_id === pendingDeleteTaskId && (t.status === 'completed' || t.status === 'encrypted')) ? 1 : 0}
+        onConfirm={confirmDeleteTask}
+      />
+
       <CertificateDialog
         isOpen={certDialogOpen}
         onClose={() => setCertDialogOpen(false)}

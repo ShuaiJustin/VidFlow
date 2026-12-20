@@ -102,7 +102,8 @@ def save_cookies_to_file(platform_id: str, cookies: str) -> bool:
         # 验证Cookie格式
         is_valid, errors, _ = validate_netscape_cookie_format(cookies)
         if not is_valid:
-            logger.warning(f"Cookie格式验证有警告: {errors[:3]}")
+            logger.warning("未保存 %s 的无效 Cookie，格式错误数为 %d", platform_id, len(errors))
+            return False
 
         # 保存Cookie
         write_cookie_file(cookie_file, cookies)
@@ -268,11 +269,12 @@ async def check_qrcode_status(platform_id: str):
         result = await service.check_status(platform_id)
 
         # 如果登录成功，保存Cookie
-        if result.status == QRLoginStatus.SUCCESS and result.cookies:
-            save_success = save_cookies_to_file(platform_id, result.cookies)
-            if not save_success:
-                # Cookie保存失败，但登录本身成功了
-                logger.warning(f"{platform_id} Cookie保存失败，但登录成功")
+        if result.status == QRLoginStatus.SUCCESS:
+            if not result.cookies or not save_cookies_to_file(platform_id, result.cookies):
+                return QRStatusResponse(
+                    status=QRLoginStatus.ERROR.value,
+                    message="扫码已确认，但未能保存有效的 Cookie，请重新登录或手动配置。",
+                )
 
         return QRStatusResponse(
             status=result.status.value,

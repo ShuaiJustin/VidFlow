@@ -12,7 +12,7 @@ from pathlib import Path
 import yt_dlp
 from src.core.tool_manager import get_tool_manager
 from src.core.cookie_storage import cookiefile_for_ytdlp
-from .base_downloader import BaseDownloader
+from .base_downloader import BaseDownloader, detect_platform
 from .proxy_config import get_ydl_proxy_opts
 
 logger = logging.getLogger(__name__)
@@ -69,7 +69,7 @@ class YoutubeDownloader(BaseDownloader):
         """获取格式选择器字符串（YouTube 专用）"""
         if format_id:
             fid = str(format_id).strip().lower()
-            if fid not in ('mp4', 'mkv', 'webm', 'mp3'):
+            if fid not in ('mp4', 'mkv', 'webm', 'mp3', 'm4a'):
                 return format_id
 
         q = (quality or 'best').strip().lower()
@@ -81,8 +81,7 @@ class YoutubeDownloader(BaseDownloader):
     @staticmethod
     def supports_url(url: str) -> bool:
         """检查是否支持该URL"""
-        url_lower = url.lower()
-        return 'youtube.com' in url_lower or 'youtu.be' in url_lower
+        return detect_platform(url) == 'youtube'
 
     def _get_youtube_cookie_path(self) -> Optional[Path]:
         """
@@ -317,14 +316,8 @@ class YoutubeDownloader(BaseDownloader):
         """下载YouTube视频"""
         try:
             output_path = output_path or str(self.output_dir)
-            output_format: Optional[str] = None
-            if format_id:
-                fid = str(format_id).strip().lower()
-                if fid in ('mp4', 'mkv', 'webm', 'mp3'):
-                    output_format = fid
-
-            format_quality = 'audio' if output_format == 'mp3' else quality
-            merge_format = output_format if output_format in ('mp4', 'mkv', 'webm') else 'mp4'
+            output_format = (format_id or '').strip().lower()
+            format_quality = 'audio' if output_format in ('mp3', 'm4a') else quality
 
             # YouTube 优化的下载选项
             ydl_opts = {
@@ -333,7 +326,7 @@ class YoutubeDownloader(BaseDownloader):
                 'quiet': False,
                 'no_warnings': False,
                 'progress_hooks': [],
-                'merge_output_format': merge_format,
+                'merge_output_format': 'mp4',
                 'http_headers': {
                     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
                     'Accept': '*/*',
@@ -378,13 +371,7 @@ class YoutubeDownloader(BaseDownloader):
             if ffmpeg_path:
                 ydl_opts['ffmpeg_location'] = str(Path(ffmpeg_path).parent)
 
-            if output_format == 'mp3':
-                ydl_opts.pop('merge_output_format', None)
-                ydl_opts['postprocessors'] = [{
-                    'key': 'FFmpegExtractAudio',
-                    'preferredcodec': 'mp3',
-                    'preferredquality': '0',
-                }]
+            self._configure_output(ydl_opts, output_format)
 
             # 添加 Cookie 支持（仅在用户已配置时使用）
             cookie_path = self._get_youtube_cookie_path()
@@ -402,7 +389,7 @@ class YoutubeDownloader(BaseDownloader):
             if task_id:
                 try:
                     from src.core.download_queue import get_download_queue
-                    cancel_checker = get_download_queue()
+                    cancel_checker = get_download_queue().stop_checker(task_id)
                 except Exception:
                     pass
 
@@ -422,7 +409,7 @@ class YoutubeDownloader(BaseDownloader):
 
                 def progress_hook(d):
                     # 检查任务是否被取消
-                    if cancel_checker and task_id and cancel_checker.is_task_cancelled_sync(task_id):
+                    if cancel_checker and cancel_checker():
                         logger.info(f"Task {task_id} cancelled, raising exception to stop download")
                         raise Exception(f"Download cancelled by user")
 
@@ -538,9 +525,8 @@ class YoutubeDownloader(BaseDownloader):
                             info = ydl.extract_info(url, download=True)
                             return {
                                 'title': info.get('title', 'Unknown'),
-                                'filename': ydl.prepare_filename(info),
+                                **self._downloaded_file(ydl, info),
                                 'duration': info.get('duration', 0),
-                                'filesize': info.get('filesize', 0),
                             }
 
                     try:

@@ -4,13 +4,8 @@ Cookie 自动获取辅助模块
 """
 import asyncio
 import logging
-import json
-from pathlib import Path
-from datetime import datetime
 from typing import Optional, Dict, List
 import time
-import os
-import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlsplit
 
@@ -26,6 +21,7 @@ class CookieErrorCode:
     SELENIUM_NOT_INSTALLED = "SELENIUM_NOT_INSTALLED"  # Selenium未安装
     BROWSER_NOT_RUNNING = "BROWSER_NOT_RUNNING"  # 浏览器未运行
     NO_COOKIES_FOUND = "NO_COOKIES_FOUND"  # 未找到Cookie
+    BROWSER_DATA_UNAVAILABLE = "BROWSER_DATA_UNAVAILABLE"
     BROWSER_ALREADY_RUNNING = "BROWSER_ALREADY_RUNNING"  # 浏览器已在运行
     PLATFORM_NOT_SUPPORTED = "PLATFORM_NOT_SUPPORTED"  # 平台不支持
     MISSING_PARAMETER = "MISSING_PARAMETER"  # 缺少参数
@@ -56,6 +52,12 @@ PLATFORM_DOMAINS = {
     "instagram": "instagram.com"
 }
 
+
+def _matches_cookie_domain(value: str, domain: str) -> bool:
+    host = (value or "").lower().lstrip(".")
+    return bool(domain) and (host == domain or host.endswith("." + domain))
+
+
 # Cookie 管理器单例
 _cookie_browser_manager = None
 
@@ -84,33 +86,19 @@ class CookieBrowserManager:
                 self.cdp_session = None
 
         if self.driver:
-            driver_pid = None
-            try:
-                service = getattr(self.driver, "service", None)
-                process = getattr(service, "process", None) if service else None
-                driver_pid = getattr(process, "pid", None) if process else None
-            except Exception:
-                driver_pid = None
-
+            service = getattr(self.driver, "service", None)
+            process = getattr(service, "process", None)
             try:
                 self.driver.quit()
             except Exception as e:
-                logger.error(f"关闭浏览器失败: {e}")
+                logger.warning("关闭受控浏览器失败: %s", type(e).__name__)
             finally:
-                if driver_pid:
+                # 仅停止本次启动且仍在运行的驱动，避免误杀已被复用的 PID。
+                if process is not None and process.poll() is None:
                     try:
-                        import sys
-                        if sys.platform == 'win32':
-                            subprocess.run(
-                                ["taskkill", "/F", "/T", "/PID", str(driver_pid)],
-                                stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL,
-                                check=False
-                            )
-                        else:
-                            os.kill(int(driver_pid), 9)
-                    except Exception as kill_error:
-                        logger.warning(f"强制结束浏览器进程失败: {kill_error}")
+                        service.stop()
+                    except Exception as e:
+                        logger.warning("清理浏览器驱动失败: %s", type(e).__name__)
                 self.driver = None
 
         self.current_platform = None
@@ -260,14 +248,6 @@ class CookieBrowserManager:
                 "should_reset": True
             }
 
-        if self.is_running:
-            return {
-                "status": "error",
-                "error": "浏览器已在运行中，请先完成当前操作",
-                "error_code": CookieErrorCode.BROWSER_ALREADY_RUNNING,
-                "should_reset": False
-            }
-
         if platform not in PLATFORM_URLS:
             return {
                 "status": "error",
@@ -276,23 +256,26 @@ class CookieBrowserManager:
                 "should_reset": True
             }
 
-        try:
-            # 在线程池中执行 Selenium 操作，避免阻塞异步事件循环
-            logger.info(f"[DEBUG] start_browser called with platform={platform}, browser={browser}")
-            loop = asyncio.get_event_loop()
-            result = await loop.run_in_executor(
-                self.executor,
-                self._start_browser_sync,
-                platform,
-                browser.lower(),
-                target_url,
-            )
+        # 在同一个单线程执行器内检查、启动和登记，避免并发请求重复开窗。
+        return await asyncio.get_running_loop().run_in_executor(
+            self.executor, self._start_if_idle, platform, browser.lower(), target_url,
+        )
 
+    def _start_if_idle(self, platform: str, browser: str, target_url: Optional[str]) -> Dict:
+        self._clear_closed_browser()
+        if self.is_running:
+            return {
+                "status": "error",
+                "error": "浏览器已在运行中，请先完成当前操作",
+                "error_code": CookieErrorCode.BROWSER_ALREADY_RUNNING,
+                "should_reset": False,
+            }
+        try:
+            result = self._start_browser_sync(platform, browser, target_url)
             if result.get("status") == "success":
                 self.current_platform = platform
-                self.current_browser = browser.lower()
+                self.current_browser = browser
                 self.is_running = True
-
             return result
 
         except Exception as e:
@@ -320,13 +303,8 @@ class CookieBrowserManager:
 
         try:
             from selenium import webdriver
+            from selenium.common.exceptions import TimeoutException
             import threading
-            import os
-
-            # 配置环境变量以优化 WebDriver 下载（尝试使用国内源或忽略 SSL 错误）
-            # 注意：最新版 webdriver_manager 通常能自动处理，但设置这些作为备用
-            os.environ["WDM_SSL_VERIFY"] = "0"
-
             logger.info(f"[DEBUG] _start_browser_sync called with platform={platform}, browser={browser}")
             browser_name = browser.capitalize()
             logger.info(f"[1/3] 正在配置 {browser_name} 浏览器选项...")
@@ -337,7 +315,7 @@ class CookieBrowserManager:
                 from selenium.webdriver.chrome.options import Options
                 from selenium.webdriver.chrome.service import Service
                 logger.info("[DEBUG] Importing ChromeDriverManager...")
-                from webdriver_manager.chrome import ChromeDriverManager
+                from webdriver_manager.chrome import ChromeDriverManager as DriverManager
                 logger.info("[DEBUG] Chrome modules imported successfully")
 
                 options = Options()
@@ -348,7 +326,7 @@ class CookieBrowserManager:
                 logger.info("[DEBUG] Importing Edge modules...")
                 from selenium.webdriver.edge.options import Options
                 from selenium.webdriver.edge.service import Service
-                from webdriver_manager.microsoft import EdgeChromiumDriverManager
+                from webdriver_manager.microsoft import EdgeChromiumDriverManager as DriverManager
                 logger.info("[DEBUG] Edge modules imported successfully")
 
                 options = Options()
@@ -359,7 +337,7 @@ class CookieBrowserManager:
                 logger.info("[DEBUG] Importing Firefox modules...")
                 from selenium.webdriver.firefox.options import Options
                 from selenium.webdriver.firefox.service import Service
-                from webdriver_manager.firefox import GeckoDriverManager
+                from webdriver_manager.firefox import GeckoDriverManager as DriverManager
                 logger.info("[DEBUG] Firefox modules imported successfully")
 
                 options = Options()
@@ -373,17 +351,13 @@ class CookieBrowserManager:
                     "should_reset": True
                 }
 
-            # 通用选项
-            options.add_argument('--disable-blink-features=AutomationControlled')
-            options.add_argument('--disable-extensions')
-            options.add_argument('--disable-notifications')
-            options.add_argument('--disable-popup-blocking')
-            options.add_argument('--start-maximized')
-            options.add_argument('--disable-gpu')
-            options.add_argument('--no-sandbox')
-            options.add_argument('--disable-dev-shm-usage')
-            # 移除硬编码 UA，使用浏览器默认 UA 以避免指纹不匹配
-            # options.add_argument('user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36')
+            if browser in ("chrome", "edge"):
+                options.add_argument('--disable-extensions')
+                options.add_argument('--disable-notifications')
+                options.add_argument('--disable-popup-blocking')
+                options.add_argument('--start-maximized')
+                options.add_argument('--disable-gpu')
+                options.add_argument('--disable-dev-shm-usage')
 
             logger.info(f"[2/3] 正在启动 {browser_name} 浏览器...")
 
@@ -393,36 +367,14 @@ class CookieBrowserManager:
 
             def start_browser_thread():
                 try:
-                    if browser == "chrome":
+                    service = Service()
+                    if not service.path:
                         try:
-                            logger.info("[DEBUG] Installing ChromeDriver via webdriver_manager...")
-                            service = Service(ChromeDriverManager().install())
-                            logger.info("[DEBUG] ChromeDriver installed successfully")
-                        except Exception as wdm_error:
-                            logger.warning(f"[DEBUG] webdriver_manager failed: {wdm_error}, trying default Service")
-                            service = Service()
-                        logger.info("[DEBUG] Creating Chrome webdriver instance...")
-                        driver_instance[0] = webdriver.Chrome(service=service, options=options)
-                    elif browser == "edge":
-                        try:
-                            logger.info("[DEBUG] Installing EdgeDriver via webdriver_manager...")
-                            service = Service(EdgeChromiumDriverManager().install())
-                            logger.info("[DEBUG] EdgeDriver installed successfully")
-                        except Exception as wdm_error:
-                            logger.warning(f"[DEBUG] webdriver_manager failed: {wdm_error}, trying default Service")
-                            service = Service()
-                        logger.info("[DEBUG] Creating Edge webdriver instance...")
-                        driver_instance[0] = webdriver.Edge(service=service, options=options)
-                    elif browser == "firefox":
-                        try:
-                            logger.info("[DEBUG] Installing GeckoDriver via webdriver_manager...")
-                            service = Service(GeckoDriverManager().install())
-                            logger.info("[DEBUG] GeckoDriver installed successfully")
-                        except Exception as wdm_error:
-                            logger.warning(f"[DEBUG] webdriver_manager failed: {wdm_error}, trying default Service")
-                            service = Service()
-                        logger.info("[DEBUG] Creating Firefox webdriver instance...")
-                        driver_instance[0] = webdriver.Firefox(service=service, options=options)
+                            service = Service(DriverManager().install())
+                        except Exception as error:
+                            logger.warning("驱动下载失败，将使用 Selenium 默认服务: %s", type(error).__name__)
+                    driver_class = {"chrome": webdriver.Chrome, "edge": webdriver.Edge, "firefox": webdriver.Firefox}[browser]
+                    driver_instance[0] = driver_class(service=service, options=options)
                     logger.info(f"[2/3] {browser_name} 浏览器已启动成功")
                     if cancel_event.is_set() and driver_instance[0]:
                         try:
@@ -506,8 +458,13 @@ class CookieBrowserManager:
 
                 # 打开登录页面
                 url = self._resolve_target_url(platform, target_url)
-                logger.info(f"[3/3] 正在打开登录页面: {url}")
-                self.driver.get(url)
+                logger.info("[3/3] 正在打开 %s 登录页面", platform)
+                # 首次驱动下载可能已耗时 180 秒，导航须在前端等待时限内结束。
+                self.driver.set_page_load_timeout(20)
+                try:
+                    self.driver.get(url)
+                except TimeoutException:
+                    logger.warning("%s 页面加载超时，保留窗口供用户继续登录", platform)
 
                 current_url = ""
                 navigation_ok = True
@@ -522,7 +479,7 @@ class CookieBrowserManager:
 
                 if not navigation_ok:
                     try:
-                        logger.warning(f"页面未自动跳转，正在重试打开: {url} (当前: {current_url})")
+                        logger.warning("%s 页面未自动跳转，正在重试", platform)
                         self.driver.execute_script("window.location.href = arguments[0];", url)
                         time.sleep(0.5)
                         current_url = self.driver.current_url or current_url
@@ -530,7 +487,7 @@ class CookieBrowserManager:
                     except Exception as retry_error:
                         logger.warning(f"重试打开登录页面失败: {retry_error}")
 
-                logger.info(f"[3/3] 登录页面已加载，等待用户登录... 当前URL: {current_url}")
+                logger.info("[3/3] 等待用户在 %s 完成登录", platform)
 
                 return {
                     "status": "success",
@@ -626,7 +583,7 @@ class CookieBrowserManager:
             }
         except Exception as e:
             logger.error(f"启动浏览器失败: {e}")
-            self.cleanup()
+            session.close()
             return {
                 "status": "error",
                 "error": f"启动浏览器失败: {str(e)}",
@@ -651,7 +608,7 @@ class CookieBrowserManager:
             # 跳过无效的 Cookie（name 为空）
             name = cookie.get('name', '')
             if not name:
-                logger.warning(f"跳过无效 Cookie: name 为空, domain={cookie.get('domain', '')}, value={cookie.get('value', '')[:20]}...")
+                logger.warning("跳过无效 Cookie: name 为空")
                 continue
 
             # Netscape 格式：domain flag path secure expiration name value
@@ -673,11 +630,8 @@ class CookieBrowserManager:
 
             secure = 'TRUE' if cookie.get('secure', False) else 'FALSE'
 
-            # 过期时间（Unix时间戳）
-            expiry = cookie.get('expiry', 0)
-            if expiry == 0:
-                # 会话 Cookie，设置为1年后过期
-                expiry = int(time.time()) + 365 * 24 * 3600
+            # CDP 的 -1 和 Selenium 缺失的 expiry 都表示会话 Cookie。
+            expiry = max(0, int(cookie.get('expiry') or 0))
 
             value = cookie.get('value', '')
 
@@ -693,12 +647,6 @@ class CookieBrowserManager:
         Returns:
             {"status": "success", "content": "Cookie内容", "count": Cookie数量}
         """
-        if not self.is_running or (not self.driver and not self.cdp_session):
-            return {
-                "status": "error",
-                "error": "浏览器未运行，请先启动浏览器"
-            }
-
         try:
             # 在线程池中执行 Selenium 操作，避免阻塞异步事件循环
             loop = asyncio.get_event_loop()
@@ -739,7 +687,7 @@ class CookieBrowserManager:
                     if self.driver.window_handles:
                         self.driver.switch_to.window(self.driver.window_handles[-1])
                     current_url = self.driver.current_url
-                logger.info(f"正在从 URL 提取 Cookie: {current_url}")
+                logger.info("正在检查当前登录页面的 Cookie")
             except Exception as session_error:
                 # 浏览器已关闭，清理资源
                 self.cleanup()
@@ -795,23 +743,19 @@ class CookieBrowserManager:
                     "should_reset": False  # 不重置，允许用户重试
                 }
 
-            # 过滤有效 Cookie
-            valid_cookies = []
-            if domain:
-                 valid_cookies = [
-                    c for c in cookies
-                    if domain in c.get('domain', '')
-                ]
+            used_cookies = [
+                c for c in cookies
+                if c.get('name') and _matches_cookie_domain(c.get('domain'), domain)
+            ]
+            if not used_cookies and not capture:
+                return {
+                    "status": "error",
+                    "error": "未检测到目标平台的 Cookie，请确认已登录后重试",
+                    "error_code": CookieErrorCode.NO_COOKIES_FOUND,
+                    "should_reset": False,
+                }
 
-            if valid_cookies:
-                used_cookies = valid_cookies
-            else:
-                # 使用所有 Cookie
-                used_cookies = cookies
-                logger.warning(f"未找到 {domain} Cookie，使用 {len(cookies)} 个 Cookie")
-
-            # 转换为 Netscape 格式
-            cookie_content = self.convert_cookies_to_netscape(used_cookies, domain)
+            cookie_content = self.convert_cookies_to_netscape(used_cookies, domain) if used_cookies else ""
 
             logger.info(f"提取 {len(used_cookies)} 个 {platform} Cookie")
 
@@ -823,10 +767,11 @@ class CookieBrowserManager:
             }
 
         except Exception as e:
-            logger.error(f"提取 Cookie 内部错误: {e}")
+            self.cleanup()
+            logger.error("提取 Cookie 内部错误: %s", type(e).__name__)
             return {
                 "status": "error",
-                "error": f"提取 Cookie 内部错误: {str(e)}",
+                "error": "提取 Cookie 失败，请重新打开受控浏览器重试",
                 "error_code": CookieErrorCode.INTERNAL_ERROR,
                 "should_reset": True
             }
@@ -838,11 +783,28 @@ class CookieBrowserManager:
         Returns:
             {"status": "success", "message": "浏览器已关闭"}
         """
-        self.cleanup()
+        await asyncio.get_running_loop().run_in_executor(self.executor, self.cleanup)
         return {
             "status": "success",
             "message": "浏览器已关闭"
         }
+
+    def _clear_closed_browser(self) -> None:
+        if not self.is_running:
+            return
+        try:
+            if self.cdp_session:
+                alive = self.cdp_session.is_alive()
+            else:
+                alive = self.driver is not None and bool(self.driver.window_handles)
+        except Exception as error:
+            logger.info("受控浏览器连接已断开: %s", type(error).__name__)
+            alive = False
+        if not alive:
+            self.cleanup()
+
+    async def get_live_status(self) -> Dict:
+        return await asyncio.get_running_loop().run_in_executor(self.executor, self.get_status)
 
     def get_status(self) -> Dict:
         """
@@ -851,6 +813,7 @@ class CookieBrowserManager:
         Returns:
             {"is_running": bool, "platform": str, "browser": str}
         """
+        self._clear_closed_browser()
         return {
             "is_running": self.is_running,
             "platform": self.current_platform,
@@ -960,14 +923,14 @@ async def extract_cookies_from_browser(platform: str, browser: str = "chrome") -
                         try:
                             cookies = browser_funcs[browser_lower](domain_name=domain)
                             cookie_list = list(cookies)
-                        except PermissionError as pe:
-                            raise Exception(f"权限不足，无法访问浏览器 Cookie。请确保：\n1. 以管理员身份运行程序\n2. 浏览器已完全关闭\n详细错误: {str(pe)}")
                         except Exception as cookie_err:
-                            error_msg = str(cookie_err).lower()
-                            if 'decrypt' in error_msg or 'key' in error_msg or 'password' in error_msg:
-                                raise Exception(f"Cookie 解密失败（可能由于浏览器 App-Bound Encryption 加密限制）。\n\n💡 解决方法：\n1. 尝试使用「受控浏览器登录」功能（推荐，更稳定）\n2. 或手动使用浏览器插件导出 Cookie\n\n详细错误: {str(cookie_err)}")
-                            else:
-                                raise
+                            # 只处理浏览器读取器本身的失败。保存/校验失败不能触发新窗口。
+                            logger.info("本机浏览器数据不可用: %s", type(cookie_err).__name__)
+                            return {
+                                "status": "error",
+                                "error": "无法读取浏览器 Cookie，请使用受控浏览器登录。",
+                                "error_code": CookieErrorCode.BROWSER_DATA_UNAVAILABLE,
+                            }
 
                         if cookie_list:
                             break
@@ -991,19 +954,16 @@ async def extract_cookies_from_browser(platform: str, browser: str = "chrome") -
                 # 转换为 Netscape 格式，过滤无效 Cookie
                 lines = ["# Netscape HTTP Cookie File\n"]
                 skipped_count = 0
+                now = time.time()
                 for cookie in cookie_list:
-                    # 跳过无效的 Cookie（name 或 domain 为空）
-                    if not cookie.name:
-                        logger.warning(f"跳过无效 Cookie: name 为空, domain={cookie.domain}, value={str(cookie.value)[:20]}...")
-                        skipped_count += 1
-                        continue
-                    if not cookie.domain:
-                        logger.warning(f"跳过无效 Cookie: domain 为空, name={cookie.name}")
+                    if (not cookie.name or not _matches_cookie_domain(cookie.domain, domain)
+                            or (cookie.expires and cookie.expires <= now)):
                         skipped_count += 1
                         continue
 
                     path = cookie.path or '/'
-                    lines.append(f"{cookie.domain}\tTRUE\t{path}\t"
+                    flag = 'TRUE' if cookie.domain.startswith('.') else 'FALSE'
+                    lines.append(f"{cookie.domain}\t{flag}\t{path}\t"
                                f"{'TRUE' if cookie.secure else 'FALSE'}\t"
                                f"{cookie.expires or 0}\t{cookie.name}\t{cookie.value}\n")
 
@@ -1013,30 +973,12 @@ async def extract_cookies_from_browser(platform: str, browser: str = "chrome") -
                 cookie_content = ''.join(lines)
                 cookie_count = len(cookie_list) - skipped_count
 
-                # region agent log
-                try:
-                    log_path = Path(r"d:\Coding Project\VidFlow\VidFlow-Desktop\.cursor\debug.log")
-                    sample_line = lines[1] if len(lines) > 1 else ""
-                    payload = {
-                        "sessionId": "debug-session",
-                        "runId": "pre-fix",
-                        "hypothesisId": "H3",
-                        "location": "backend/src/core/cookie_helper.py:extract_cookies_from_browser",
-                        "message": "Browser cookie converted to Netscape",
-                        "data": {
-                            "platform": platform,
-                            "browser": browser,
-                            "cookieCount": cookie_count,
-                            "sampleLine": sample_line.strip()
-                        },
-                        "timestamp": int(time.time() * 1000)
+                if not cookie_count:
+                    return {
+                        "status": "error",
+                        "error": "未找到匹配目标平台的有效 Cookie",
+                        "error_code": CookieErrorCode.NO_COOKIES_FOUND,
                     }
-                    log_path.parent.mkdir(parents=True, exist_ok=True)
-                    with log_path.open("a", encoding="utf-8") as f:
-                        f.write(json.dumps(payload, ensure_ascii=False) + "\n")
-                except Exception:
-                    pass
-                # endregion
 
                 logger.info(f"成功从 {browser} 提取 {cookie_count} 个 {platform} Cookie")
 
@@ -1050,10 +992,10 @@ async def extract_cookies_from_browser(platform: str, browser: str = "chrome") -
                 }
 
             except Exception as e:
-                logger.error(f"从浏览器提取 Cookie 失败: {e}")
+                logger.error("从浏览器提取 Cookie 失败: %s", type(e).__name__)
                 return {
                     "status": "error",
-                    "error": f"从浏览器提取 Cookie 失败。\n\n错误详情：{str(e)}\n\n💡 建议：\n1. 确保已在 {browser} 浏览器中登录 {platform}\n2. 或使用「自动获取 Cookie」功能",
+                    "error": "读取浏览器 Cookie 失败，请检查浏览器或使用受控浏览器登录。",
                     "error_code": CookieErrorCode.INTERNAL_ERROR
                 }
 
@@ -1063,8 +1005,8 @@ async def extract_cookies_from_browser(platform: str, browser: str = "chrome") -
     except ImportError:
         return {
             "status": "error",
-            "error": "browser-cookie3 未安装。请运行: pip install browser-cookie3",
-            "error_code": CookieErrorCode.INTERNAL_ERROR
+            "error": "浏览器读取组件不可用，请使用受控浏览器登录。",
+            "error_code": CookieErrorCode.BROWSER_DATA_UNAVAILABLE
         }
     except Exception as e:
         logger.error(f"从浏览器提取 Cookie 发生异常: {e}")

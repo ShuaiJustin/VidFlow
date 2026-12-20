@@ -18,6 +18,7 @@ interface CookiePlatform {
   description: string;
   configured: boolean;
   category: string;
+  browser_supported?: boolean;
   file_size?: number;
   last_modified?: string;
   guide_url?: string;
@@ -25,6 +26,7 @@ interface CookiePlatform {
 
 interface CookieManagerProps {
   onCookieUpdate?: () => void;
+  active?: boolean;
   targetPlatform?: string | null;
   targetUrl?: string | null;
   onTargetPlatformHandled?: () => void;
@@ -58,19 +60,18 @@ const validateNetscapeCookieContent = (content: string): CookieValidationResult 
 
     cookieLines += 1;
 
-    const tabParts = rawLine.split('\t');
-    const parts = tabParts.length >= 7 ? tabParts : line.split(/\s+/);
+    const parts = rawLine.split('\t');
 
-    if (parts.length < 7) {
+    if (parts.length !== 7) {
       return {
         isValid: false,
         cookieLines,
         errorLine: i + 1,
-        errorMessage: '字段数不足（需要 7 列，用 TAB 分隔）'
+        errorMessage: '需要 7 列，用 TAB 分隔'
       };
     }
 
-    const domain = (parts[0] || '').trim();
+    const domain = parts[0].replace(/^#HttpOnly_/, '').trim();
     const includeSubdomains = (parts[1] || '').trim().toUpperCase();
     const path = (parts[2] || '').trim();
     const secure = (parts[3] || '').trim().toUpperCase();
@@ -143,7 +144,7 @@ const validateNetscapeCookieContent = (content: string): CookieValidationResult 
   return { isValid: true, cookieLines };
 };
 
-export const CookieManager: React.FC<CookieManagerProps> = ({ onCookieUpdate, targetPlatform, targetUrl, onTargetPlatformHandled }) => {
+export const CookieManager: React.FC<CookieManagerProps> = ({ active = true, onCookieUpdate, targetPlatform, targetUrl, onTargetPlatformHandled }) => {
   const [platforms, setPlatforms] = useState<CookiePlatform[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedPlatform, setSelectedPlatform] = useState<string | null>(null);
@@ -156,8 +157,11 @@ export const CookieManager: React.FC<CookieManagerProps> = ({ onCookieUpdate, ta
   const [saving, setSaving] = useState(false);
 
   // 自动获取Cookie相关状态
-  const [autoGetMode, setAutoGetMode] = useState(false);
-  const [browserRunning, setBrowserRunning] = useState(false);
+  const [browserPhase, setBrowserPhase] = useState<'idle' | 'starting' | 'running' | 'saved' | 'closing'>('idle');
+  const [restoring, setRestoring] = useState(true);
+  const autoGetMode = browserPhase !== 'idle';
+  const browserRunning = browserPhase === 'running' || browserPhase === 'saved';
+  const actionsDisabled = loading || restoring || saving || autoGetMode;
   // 从浏览器读取Cookie相关状态
   const [selectedBrowser, setSelectedBrowser] = useState<string>('chrome');
   const browserDisplayName = selectedBrowser === 'chrome' ? 'Chrome' : selectedBrowser === 'edge' ? 'Edge' : 'Firefox';
@@ -213,13 +217,6 @@ export const CookieManager: React.FC<CookieManagerProps> = ({ onCookieUpdate, ta
       if (response?.status === 'success') {
         setCookieContent(response.content || '');
         setSelectedPlatform(platform);
-        // 滚动到编辑器区域
-        setTimeout(() => {
-          const editorElement = document.getElementById('cookie-editor');
-          if (editorElement) {
-            editorElement.scrollIntoView({ behavior: 'smooth', block: 'start' });
-          }
-        }, 100);
       }
     } catch (error: any) {
       console.error('Failed to load cookie content:', error);
@@ -310,23 +307,30 @@ export const CookieManager: React.FC<CookieManagerProps> = ({ onCookieUpdate, ta
     }
   };
 
+  const resetManagedBrowser = () => {
+    setBrowserPhase('idle');
+    setSelectedPlatform(null);
+    setCookieContent('');
+  };
+
   const restoreManagedBrowserSession = async () => {
     try {
       const response = await invoke('check_selenium_status', {});
       const session = response?.data;
       if (!session?.is_running || !session?.platform) {
-        return;
+        return false;
       }
 
       setSelectedPlatform(session.platform);
       if (['chrome', 'edge', 'firefox'].includes(session.browser)) {
         setSelectedBrowser(session.browser);
       }
-      setAutoGetMode(true);
-      setBrowserRunning(true);
+      setBrowserPhase('running');
       showMessage('info', '已恢复进行中的受控浏览器登录，请登录完成后点击“完成登录”。');
+      return true;
     } catch (error) {
       console.warn('Failed to restore managed browser session:', error);
+      return false;
     }
   };
 
@@ -334,7 +338,8 @@ export const CookieManager: React.FC<CookieManagerProps> = ({ onCookieUpdate, ta
   const startAutoGetCookie = async (platform: string) => {
     try {
       setLoading(true);
-      setAutoGetMode(true);
+      setBrowserPhase('starting');
+      setCookieContent('');
       setSelectedPlatform(platform);
 
       // 显示加载提示
@@ -345,7 +350,7 @@ export const CookieManager: React.FC<CookieManagerProps> = ({ onCookieUpdate, ta
         setSelectedBrowser('chrome');
         showMessage('info', '正在启动新片场专用 Chrome，请稍候...\n该窗口使用持久登录状态且不使用 WebDriver。');
       } else {
-        showMessage('info', `正在启动 ${browserName} 浏览器，请稍候...\n（首次使用可能需要下载 WebDriver，大约需要 10-30 秒）`);
+        showMessage('info', `正在启动 ${browserName} 浏览器，首次使用可能需要下载 WebDriver，请稍候。`);
       }
 
       // 启动浏览器 - TauriIntegration 会将业务错误转换为异常
@@ -357,18 +362,11 @@ export const CookieManager: React.FC<CookieManagerProps> = ({ onCookieUpdate, ta
 
       // ✅ 只有成功时才会到这里
       setManagedBrowserTargetUrl(null);
-      setBrowserRunning(true);
+      setBrowserPhase('running');
       const loginUrl = startResult?.url ? String(startResult.url) : '';
       const currentUrl = startResult?.current_url ? String(startResult.current_url) : '';
       const navigationOk = startResult?.navigation_ok;
 
-      // 滚动到操作面板
-      setTimeout(() => {
-        const panelElement = document.getElementById('auto-get-cookie-panel');
-        if (panelElement) {
-          panelElement.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        }
-      }, 100);
 
       if (navigationOk === false) {
         showMessage(
@@ -383,26 +381,12 @@ export const CookieManager: React.FC<CookieManagerProps> = ({ onCookieUpdate, ta
       }
 
     } catch (error: any) {
-      console.error('Failed to start auto get cookie:', error);
-
-      // ✅ 统一的错误处理 - 所有错误都会进入这里
-      const errorMsg = error.message || '启动浏览器失败';
-      const errorMsgLower = String(errorMsg).toLowerCase();
-
-      // 根据错误内容提供友好提示
-      if (errorMsgLower.includes('pip install')) {
-        showMessage('error', errorMsg);
-      } else if (errorMsg.includes('未安装') || errorMsg.includes('not found')) {
-        showMessage('error', errorMsg);
-      } else if (errorMsg.includes('已在运行')) {
-        showMessage('error', '浏览器已在运行中，请先完成当前操作或关闭浏览器');
-      } else {
-        showMessage('error', `启动浏览器失败：${errorMsg}`);
+      resetManagedBrowser();
+      if (error.error_code === 'BROWSER_ALREADY_RUNNING' || error.message?.includes('已在运行')
+        || error.code === 'ECONNABORTED' || error.code === 'ERR_NETWORK') {
+        if (await restoreManagedBrowserSession()) return;
       }
-
-      // ✅ 清理状态
-      setAutoGetMode(false);
-      setBrowserRunning(false);
+      showMessage('error', error.message || '启动浏览器失败');
     } finally {
       setLoading(false);
     }
@@ -413,44 +397,27 @@ export const CookieManager: React.FC<CookieManagerProps> = ({ onCookieUpdate, ta
     try {
       setLoading(true);
 
-      // 提取Cookie - TauriIntegration 会将业务错误转换为异常
       const response = await invoke('extract_cookies', {});
-
-      // ✅ 只有成功时才会到这里
-      const content = response.content || '';
       const count = response.count || 0;
+      showMessage('success', count
+        ? `成功提取并保存 ${count} 个 Cookie。`
+        : '已获取当前视频信息，没有新 Cookie，原配置保持不变。');
 
-      // 设置到文本框
-      setCookieContent(content);
-
-      showMessage('success', `成功提取 ${count} 个Cookie！Cookie已自动保存，您可以直接关闭浏览器。`);
-
-      // 关闭浏览器
-      await invoke('close_cookie_browser', {});
-      setBrowserRunning(false);
-
-      // 刷新状态
-      await loadCookiesStatus();
-
-      // 退出自动模式
-      setAutoGetMode(false);
-
-      if (onCookieUpdate) {
-        onCookieUpdate();
+      setBrowserPhase('closing');
+      try {
+        await invoke('close_cookie_browser', {});
+        resetManagedBrowser();
+      } catch {
+        setBrowserPhase('saved');
+        showMessage('error', '获取已完成，但关闭浏览器失败。请重试关闭浏览器。');
       }
-
+      await loadCookiesStatus();
+      onCookieUpdate?.();
     } catch (error: any) {
-      console.error('Failed to extract cookies:', error);
-
-      // ✅ 统一的错误处理
-      const errorMsg = error.message || '提取Cookie失败';
-      showMessage('error', errorMsg);
-
-      // 如果是浏览器相关错误，清理状态
-      if (errorMsg.includes('浏览器') || errorMsg.includes('browser') ||
-          errorMsg.includes('未运行') || errorMsg.includes('已关闭')) {
-        setBrowserRunning(false);
-        setAutoGetMode(false);
+      const message = error.message || '提取Cookie失败';
+      showMessage('error', message);
+      if (error.should_reset ?? (message.includes('未运行') || message.includes('已关闭'))) {
+        resetManagedBrowser();
       }
     } finally {
       setLoading(false);
@@ -460,16 +427,16 @@ export const CookieManager: React.FC<CookieManagerProps> = ({ onCookieUpdate, ta
   // 取消自动获取
   const cancelAutoGetCookie = async () => {
     try {
-      if (browserRunning) {
-        await invoke('close_cookie_browser', {});
-      }
-      setBrowserRunning(false);
-      setAutoGetMode(false);
-      setSelectedPlatform(null);
-      showMessage('info', '已取消自动获取Cookie');
-    } catch (error: any) {
-      console.error('Failed to cancel auto get:', error);
-      showMessage('error', '关闭浏览器失败');
+      setLoading(true);
+      setBrowserPhase('closing');
+      await invoke('close_cookie_browser', {});
+      resetManagedBrowser();
+      showMessage('info', browserPhase === 'saved' ? '浏览器已关闭' : '已取消自动获取Cookie');
+    } catch {
+      setBrowserPhase(browserPhase);
+      showMessage('error', '关闭浏览器失败，请重试');
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -503,15 +470,11 @@ export const CookieManager: React.FC<CookieManagerProps> = ({ onCookieUpdate, ta
       }
 
     } catch (error: any) {
-      console.error('Failed to extract from browser:', error);
-
       const errorMsg = error.message || '提取Cookie失败';
-      const errorMsgLower = String(errorMsg).toLowerCase();
-      const shouldStartManagedBrowser =
-        (errorMsgLower.includes('cookie') &&
-          (errorMsgLower.includes('not found') || errorMsgLower.includes('no matching') || errorMsgLower.includes('decrypt') || errorMsgLower.includes('encryption'))) ||
-        (errorMsg.includes('未从') && errorMsg.includes('Cookie')) ||
-        errorMsg.includes('加密');
+      // 旧版后端没有错误码，仅在这种情况下兼容文字判断。
+      const shouldStartManagedBrowser = error.error_code
+        ? ['NO_COOKIES_FOUND', 'BROWSER_DATA_UNAVAILABLE'].includes(error.error_code)
+        : /no matching cookie|cookie.*(?:not found|decrypt|encryption)|未从.*Cookie|未找到匹配目标平台|Cookie.*(?:解密|加密)/i.test(errorMsg);
 
       if (shouldStartManagedBrowser) {
         showMessage('info', `${browserDisplayName} 中没有可用Cookie，正在启动受控浏览器登录。`);
@@ -536,17 +499,47 @@ export const CookieManager: React.FC<CookieManagerProps> = ({ onCookieUpdate, ta
     }
   };
 
-
   useEffect(() => {
     setCookieValidation(validateNetscapeCookieContent(cookieContent));
   }, [cookieContent]);
+
+  useEffect(() => {
+    if (!active || !selectedPlatform) return;
+    const id = autoGetMode ? 'auto-get-cookie-panel' : 'cookie-editor';
+    const timer = window.setTimeout(() => {
+      document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 100);
+    return () => window.clearTimeout(timer);
+  }, [active, selectedPlatform, autoGetMode, browserPhase]);
 
 
   // 初始加载
   useEffect(() => {
     loadCookiesStatus();
-    restoreManagedBrowserSession();
+    restoreManagedBrowserSession().finally(() => setRestoring(false));
   }, []);
+
+  // 用户可能在外部直接关闭窗口，回到 VidFlow 时核实会话是否仍在。
+  useEffect(() => {
+    if (!browserRunning || loading) return;
+    let active = true;
+    const checkWindow = async () => {
+      try {
+        const status = await invoke('check_selenium_status', {});
+        if (active && status?.data?.is_running === false) {
+          resetManagedBrowser();
+          if (browserPhase !== 'saved') showMessage('info', '受控浏览器已关闭，可以重新获取 Cookie。');
+        }
+      } catch {
+        // 暂时无法查询时保留登录流程。
+      }
+    };
+    window.addEventListener('focus', checkWindow);
+    return () => {
+      active = false;
+      window.removeEventListener('focus', checkWindow);
+    };
+  }, [browserRunning, browserPhase, loading]);
 
   useEffect(() => {
     if (targetUrl) {
@@ -567,7 +560,7 @@ export const CookieManager: React.FC<CookieManagerProps> = ({ onCookieUpdate, ta
         }));
 
         // 延迟滚动，等待分类展开动画完成
-        setTimeout(() => {
+        const timer = window.setTimeout(() => {
           const element = document.getElementById(`cookie-platform-${targetPlatform}`);
           if (element) {
             element.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -580,6 +573,7 @@ export const CookieManager: React.FC<CookieManagerProps> = ({ onCookieUpdate, ta
           // 通知父组件已处理完目标平台
           onTargetPlatformHandled?.();
         }, 100);
+        return () => window.clearTimeout(timer);
       }
     }
   }, [targetPlatform, platforms, onTargetPlatformHandled]);
@@ -589,6 +583,23 @@ export const CookieManager: React.FC<CookieManagerProps> = ({ onCookieUpdate, ta
     setSelectedPlatform(null);
     setCookieContent('');
   };
+
+  const browserActions = (platform: CookiePlatform) => platform.browser_supported === false ? (
+    <p className="text-xs text-muted-foreground">此平台仅支持手动配置 Cookie。</p>
+  ) : (
+    <>
+      <Button variant="default" size="sm" className="w-full bg-blue-600 hover:bg-blue-700" onClick={() => extractFromBrowser(platform.platform)} disabled={actionsDisabled}>
+        <CookieIcon className="size-4 mr-2" />
+        从{browserDisplayName}读取 Cookie（推荐）
+      </Button>
+      <p className="text-xs text-muted-foreground">请先在 {browserDisplayName} 登录并完全关闭浏览器。</p>
+      <Button variant="outline" size="sm" className="w-full" onClick={() => startAutoGetCookie(platform.platform)} disabled={actionsDisabled}>
+        <Bot className="size-4 mr-2" />
+        受控浏览器登录（自动获取）
+      </Button>
+      <p className="text-xs text-muted-foreground">读不到可用 Cookie 时会自动打开受控浏览器，也可以直接点击登录。</p>
+    </>
+  );
 
   return (
     <div className="space-y-6">
@@ -640,9 +651,11 @@ export const CookieManager: React.FC<CookieManagerProps> = ({ onCookieUpdate, ta
           {/* 浏览器选择器 */}
           <div className="space-y-2">
             <label htmlFor="cookie-browser" className="text-sm font-medium">选择浏览器</label>
+            {restoring && <p role="status" className="text-sm text-muted-foreground">正在检查受控浏览器状态…</p>}
             <select
               id="cookie-browser"
               value={selectedBrowser}
+              disabled={actionsDisabled}
               onChange={(e) => setSelectedBrowser(e.target.value)}
               className="w-full px-3 py-2 border rounded-md bg-background"
             >
@@ -730,6 +743,7 @@ export const CookieManager: React.FC<CookieManagerProps> = ({ onCookieUpdate, ta
                     variant="default"
                     size="sm"
                     className="flex-1"
+                    disabled={actionsDisabled}
                     onClick={() => loadCookieContent(platform.platform)}
                   >
                     <FileText className="size-4 mr-2" />
@@ -739,6 +753,7 @@ export const CookieManager: React.FC<CookieManagerProps> = ({ onCookieUpdate, ta
                     <Button
                       variant="destructive"
                       size="sm"
+                      disabled={actionsDisabled}
                       onClick={() => deleteCookie(platform.platform)}
                     >
                       <Trash2 className="size-4 mr-2" />
@@ -746,38 +761,7 @@ export const CookieManager: React.FC<CookieManagerProps> = ({ onCookieUpdate, ta
                     </Button>
                   )}
                 </div>
-                {/* 从浏览器读取Cookie按钮（推荐） */}
-                <div className="space-y-1">
-                  <Button
-                    variant="default"
-                    size="sm"
-                    className="w-full bg-blue-600 hover:bg-blue-700"
-                    onClick={() => extractFromBrowser(platform.platform)}
-                    disabled={loading || browserRunning}
-                  >
-                    <CookieIcon className="size-4 mr-2" />
-                    从{browserDisplayName}读取 Cookie（推荐）
-                  </Button>
-                  <p className="text-xs text-muted-foreground">
-                    已在 {browserDisplayName} 登录后使用；建议先完全关闭浏览器再点击
-                  </p>
-                </div>
-                {/* 受控浏览器登录方式 */}
-                <div className="space-y-1">
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    className="w-full"
-                    onClick={() => startAutoGetCookie(platform.platform)}
-                    disabled={loading || browserRunning}
-                  >
-                    <Bot className="size-4 mr-2" />
-                    受控浏览器登录（自动获取）
-                  </Button>
-                  <p className="text-xs text-muted-foreground">
-                    如果上方读取失败，可用此方式登录后自动提取并保存
-                  </p>
-                </div>
+                {browserActions(platform)}
               </CardContent>
             </Card>
           ))}
@@ -825,35 +809,18 @@ export const CookieManager: React.FC<CookieManagerProps> = ({ onCookieUpdate, ta
                     </CardHeader>
                     <CardContent className="space-y-3">
                       <div className="flex gap-2">
-                        <Button variant="default" size="sm" className="flex-1" onClick={() => loadCookieContent(platform.platform)}>
+                        <Button variant="default" size="sm" className="flex-1" disabled={actionsDisabled} onClick={() => loadCookieContent(platform.platform)}>
                           <FileText className="size-4 mr-2" />
                           {platform.configured ? '编辑' : '手动配置'}
                         </Button>
                         {platform.configured && (
-                          <Button variant="destructive" size="sm" onClick={() => deleteCookie(platform.platform)}>
+                          <Button variant="destructive" size="sm" disabled={actionsDisabled} onClick={() => deleteCookie(platform.platform)}>
                             <Trash2 className="size-4 mr-2" />
                             删除
                           </Button>
                         )}
                       </div>
-                      <div className="space-y-1">
-                        <Button variant="default" size="sm" className="w-full bg-blue-600 hover:bg-blue-700" onClick={() => extractFromBrowser(platform.platform)} disabled={loading || browserRunning}>
-                          <CookieIcon className="size-4 mr-2" />
-                          从{browserDisplayName}读取 Cookie（推荐）
-                        </Button>
-                        <p className="text-xs text-muted-foreground">
-                          已在 {browserDisplayName} 登录后使用；建议先完全关闭浏览器再点击
-                        </p>
-                      </div>
-                      <div className="space-y-1">
-                        <Button variant="outline" size="sm" className="w-full" onClick={() => startAutoGetCookie(platform.platform)} disabled={loading || browserRunning}>
-                          <Bot className="size-4 mr-2" />
-                          受控浏览器登录（自动获取）
-                        </Button>
-                        <p className="text-xs text-muted-foreground">
-                          如果上方读取失败，可用此方式登录后自动提取并保存
-                        </p>
-                      </div>
+                      {browserActions(platform)}
                     </CardContent>
                   </Card>
                 ))}
@@ -901,35 +868,18 @@ export const CookieManager: React.FC<CookieManagerProps> = ({ onCookieUpdate, ta
                     </CardHeader>
                     <CardContent className="space-y-3">
                       <div className="flex gap-2">
-                        <Button variant="default" size="sm" className="flex-1" onClick={() => loadCookieContent(platform.platform)}>
+                        <Button variant="default" size="sm" className="flex-1" disabled={actionsDisabled} onClick={() => loadCookieContent(platform.platform)}>
                           <FileText className="size-4 mr-2" />
                           {platform.configured ? '编辑' : '手动配置'}
                         </Button>
                         {platform.configured && (
-                          <Button variant="destructive" size="sm" onClick={() => deleteCookie(platform.platform)}>
+                          <Button variant="destructive" size="sm" disabled={actionsDisabled} onClick={() => deleteCookie(platform.platform)}>
                             <Trash2 className="size-4 mr-2" />
                             删除
                           </Button>
                         )}
                       </div>
-                      <div className="space-y-1">
-                        <Button variant="default" size="sm" className="w-full bg-blue-600 hover:bg-blue-700" onClick={() => extractFromBrowser(platform.platform)} disabled={loading || browserRunning}>
-                          <CookieIcon className="size-4 mr-2" />
-                          从{browserDisplayName}读取 Cookie（推荐）
-                        </Button>
-                        <p className="text-xs text-muted-foreground">
-                          已在 {browserDisplayName} 登录后使用；建议先完全关闭浏览器再点击
-                        </p>
-                      </div>
-                      <div className="space-y-1">
-                        <Button variant="outline" size="sm" className="w-full" onClick={() => startAutoGetCookie(platform.platform)} disabled={loading || browserRunning}>
-                          <Bot className="size-4 mr-2" />
-                          受控浏览器登录（自动获取）
-                        </Button>
-                        <p className="text-xs text-muted-foreground">
-                          如果上方读取失败，可用此方式登录后自动提取并保存
-                        </p>
-                      </div>
+                      {browserActions(platform)}
                     </CardContent>
                   </Card>
                 ))}
@@ -941,7 +891,21 @@ export const CookieManager: React.FC<CookieManagerProps> = ({ onCookieUpdate, ta
       )}
 
       {/* 自动获取Cookie流程提示 */}
-      {autoGetMode && browserRunning && (
+      {(browserPhase === 'starting' || browserPhase === 'closing') && (
+        <div id="auto-get-cookie-panel" role="status" className="flex items-center gap-2 py-4">
+          <Loader2 className="size-4 animate-spin" />
+          {browserPhase === 'closing' ? '正在关闭浏览器…' : `正在启动 ${browserDisplayName}，请稍候…`}
+        </div>
+      )}
+      {browserPhase === 'saved' && (
+        <Alert id="auto-get-cookie-panel">
+          <AlertDescription>
+            获取已完成，浏览器尚未关闭。
+            <Button variant="outline" disabled={loading} onClick={cancelAutoGetCookie}>重试关闭浏览器</Button>
+          </AlertDescription>
+        </Alert>
+      )}
+      {browserPhase === 'running' && (
         <Alert id="auto-get-cookie-panel" className="border-green-600 bg-green-50 dark:bg-green-900/20">
           <CheckCircle2 className="h-4 w-4 text-green-600 animate-pulse" />
           <AlertDescription>
@@ -1038,7 +1002,7 @@ export const CookieManager: React.FC<CookieManagerProps> = ({ onCookieUpdate, ta
             <div className="flex gap-3">
               <Button
                 onClick={saveCookieContent}
-                disabled={saving || !cookieContent.trim() || !cookieValidation.isValid}
+                disabled={actionsDisabled || !cookieContent.trim() || !cookieValidation.isValid}
                 className="flex-1"
               >
                 {saving ? (

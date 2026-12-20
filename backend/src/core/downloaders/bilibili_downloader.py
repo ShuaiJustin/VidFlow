@@ -10,7 +10,7 @@ from pathlib import Path
 import yt_dlp
 from src.core.tool_manager import get_tool_manager
 from src.core.cookie_storage import cookiefile_for_ytdlp
-from .base_downloader import BaseDownloader
+from .base_downloader import BaseDownloader, detect_platform
 from .proxy_config import get_ydl_proxy_opts
 
 logger = logging.getLogger(__name__)
@@ -26,8 +26,7 @@ class BilibiliDownloader(BaseDownloader):
     @staticmethod
     def supports_url(url: str) -> bool:
         """检查是否支持该URL"""
-        url_lower = url.lower()
-        return 'bilibili.com' in url_lower or 'b23.tv' in url_lower
+        return detect_platform(url) == 'bilibili'
 
     def _get_bilibili_cookie_path(self) -> Optional[Path]:
         """
@@ -38,7 +37,7 @@ class BilibiliDownloader(BaseDownloader):
         """
         # 使用统一的 Cookie 目录获取函数（支持打包环境）
         from .cookie_manager import get_cookie_base_dir
-        from src.core.cookie_storage import read_cookie_file, is_encrypted_cookie_file_text
+        from src.core.cookie_storage import is_encrypted_cookie_file_text
 
         cookie_dir = get_cookie_base_dir()
         cookie_file = cookie_dir / "bilibili_cookies.txt"
@@ -173,9 +172,12 @@ class BilibiliDownloader(BaseDownloader):
         try:
             output_path = output_path or str(self.output_dir)
 
+            output_format = (format_id or '').strip().lower()
+            format_quality = 'audio' if output_format in ('mp3', 'm4a') else quality
+
             # B站优化的下载选项
             ydl_opts = {
-                'format': self._get_bilibili_format(quality, format_id),
+                'format': self._get_bilibili_format(format_quality, format_id),
                 'outtmpl': f'{output_path}/%(title)s_{quality}.%(ext)s',
                 'quiet': False,
                 'no_warnings': False,
@@ -203,8 +205,19 @@ class BilibiliDownloader(BaseDownloader):
             if ffmpeg_path:
                 ydl_opts['ffmpeg_location'] = str(Path(ffmpeg_path).parent)
 
+            self._configure_output(ydl_opts, output_format)
+
             # 添加 Cookie 支持（用于下载大会员内容、登录专享等）
             cookie_path = self._get_bilibili_cookie_path()
+
+            # 取消检查（用于在 progress_hook 中检查暂停/取消）
+            cancel_checker = None
+            if task_id:
+                try:
+                    from src.core.download_queue import get_download_queue
+                    cancel_checker = get_download_queue().stop_checker(task_id)
+                except Exception:
+                    pass
 
             # 添加进度钩子
             if progress_callback:
@@ -221,6 +234,9 @@ class BilibiliDownloader(BaseDownloader):
                 }
 
                 def progress_hook(d):
+                    if cancel_checker and cancel_checker():
+                        raise Exception("Download cancelled by user")
+
                     if d['status'] == 'downloading':
                         try:
                             downloaded = d.get('downloaded_bytes', 0)
@@ -291,9 +307,8 @@ class BilibiliDownloader(BaseDownloader):
                     info = ydl.extract_info(url, download=True)
                     return {
                         'title': info.get('title', 'Unknown'),
-                        'filename': ydl.prepare_filename(info),
+                        **self._downloaded_file(ydl, info),
                         'duration': info.get('duration', 0),
-                        'filesize': info.get('filesize', 0),
                     }
 
             with cookiefile_for_ytdlp(cookie_path) as ytdlp_cookie_path:
@@ -353,7 +368,7 @@ class BilibiliDownloader(BaseDownloader):
         """
         if format_id:
             fid = str(format_id).strip().lower()
-            if fid not in ('mp4', 'mkv', 'webm', 'mp3'):
+            if fid not in ('mp4', 'mkv', 'webm', 'mp3', 'm4a'):
                 return format_id
 
         # B站画质对应关系
@@ -369,7 +384,7 @@ class BilibiliDownloader(BaseDownloader):
             '720p': 'bestvideo[height<=720][vcodec^=avc]+bestaudio/bestvideo[height<=720]+bestaudio/best[height<=720]',
             '480p': 'bestvideo[height<=480][vcodec^=avc]+bestaudio/bestvideo[height<=480]+bestaudio/best[height<=480]',
             '360p': 'bestvideo[height<=360][vcodec^=avc]+bestaudio/bestvideo[height<=360]+bestaudio/best[height<=360]',
-            'audio': 'bestaudio',
+            'audio': 'bestaudio/best',
         }
 
         return bilibili_quality_map.get(quality.lower(), bilibili_quality_map['best'])

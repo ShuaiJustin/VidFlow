@@ -29,7 +29,7 @@ jobs:
     - name: 运行前端测试
       run: |
         cd frontend
-        npm run test --if-present
+        npm run test:run
 
     - name: 构建前端
       run: |
@@ -70,7 +70,7 @@ jobs:
     - name: 运行后端测试
       run: |
         cd backend
-        pytest tests/ --if-present || echo "跳过测试"
+        python -m pytest tests/test_api tests/test_core tests/test_models tests/test_main -m "not network and not integration"
 
   lint:
     name: 代码质量检查
@@ -92,4 +92,4 @@ jobs:
     - name: ESLint 检查
       run: |
         cd frontend
-        npm run lint --if-present || echo "跳过 lint"
+        npm run lint

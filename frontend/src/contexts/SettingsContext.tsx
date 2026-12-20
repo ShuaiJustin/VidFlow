@@ -1,8 +1,9 @@
 /**
  * 全局设置上下文 - 与后端配置同步
  */
-import { createContext, useContext, useState, useEffect, ReactNode } from 'react';
+import { createContext, useCallback, useContext, useState, useEffect, useRef, ReactNode } from 'react';
 import { invoke } from '../components/TauriIntegration';
+import { useBackend } from './BackendContext';
 
 export interface Settings {
   downloadPath: string;
@@ -37,58 +38,83 @@ interface SettingsContextType {
   updateSettings: (newSettings: Partial<Settings>) => Promise<void>;
   resetSettings: () => Promise<void>;
   loading: boolean;
+  writing: boolean;
+  error: string | null;
+  reload: () => Promise<void>;
+  draft: Partial<Settings>;
+  setDraft: React.Dispatch<React.SetStateAction<Partial<Settings>>>;
 }
 
 const SettingsContext = createContext<SettingsContextType>({
   settings: defaultSettings,
   updateSettings: async () => {},
   resetSettings: async () => {},
-  loading: true
+  loading: true,
+  writing: false,
+  error: null,
+  reload: async () => {},
+  draft: {},
+  setDraft: () => {},
 });
 
-export function SettingsProvider({ children }: { children: ReactNode }) {
-  const [settings, setSettings] = useState<Settings>(defaultSettings);
-  const [loading, setLoading] = useState(true);
-
-  // 从后端加载配置
-  const loadSettingsFromBackend = async () => {
-    try {
-      setLoading(true);
-      const response = await invoke('get_config');
-
-      if (response && response.status === 'success') {
-        const backendConfig = response.config;
-
-        // 将后端配置转换为前端格式
-        const frontendSettings: Settings = {
-          downloadPath: backendConfig.download?.default_path || '',
-          defaultQuality: backendConfig.download?.default_quality || '1080p',
-          defaultFormat: backendConfig.download?.default_format || 'mp4',
-          maxConcurrentDownloads: backendConfig.download?.max_concurrent || 3,
-          autoSubtitle: backendConfig.download?.auto_subtitle || false,
-          autoTranslate: backendConfig.download?.auto_translate || false,
-          theme: backendConfig.app?.theme || 'light',
-          language: backendConfig.app?.language || 'zh-CN',
-          notifications: backendConfig.advanced?.notifications !== false,
-          autoUpdate: backendConfig.advanced?.auto_update !== false,
-          saveHistory: backendConfig.advanced?.save_history !== false,
-        };
-
-        setSettings(frontendSettings);
-        console.log('✅ 设置已从后端加载:', frontendSettings);
-      }
-    } catch (error) {
-      console.error('❌ 从后端加载设置失败，使用默认设置:', error);
-      setSettings(defaultSettings);
-    } finally {
-      setLoading(false);
-    }
+function readSettings(response: any): Settings {
+  const config = response?.config;
+  if (response?.status !== 'success' || !config?.download?.default_path || !config.app || !config.advanced) {
+    throw new Error(response?.message || '配置响应不完整，请重新加载');
+  }
+  const { download, app, advanced } = config;
+  return {
+    downloadPath: download.default_path,
+    defaultQuality: download.default_quality === '4k' ? '2160p' : download.default_quality || '1080p',
+    defaultFormat: download.default_format || 'mp4',
+    maxConcurrentDownloads: download.max_concurrent ?? 3,
+    autoSubtitle: download.auto_subtitle ?? false,
+    autoTranslate: download.auto_subtitle === true && download.auto_translate === true &&
+      download.online_translation_confirmed === true,
+    theme: app.theme || 'light',
+    language: app.language || 'zh-CN',
+    notifications: advanced.notifications !== false,
+    autoUpdate: advanced.auto_update !== false,
+    saveHistory: advanced.save_history !== false,
   };
+}
 
-  // 初始加载
-  useEffect(() => {
-    loadSettingsFromBackend();
+export function SettingsProvider({ children }: { children: ReactNode }) {
+  const { state: backend } = useBackend();
+  const [settings, setSettings] = useState<Settings>({ ...defaultSettings, notifications: false });
+  const [loading, setLoading] = useState(true);
+  const [writing, setWriting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [draft, setDraft] = useState<Partial<Settings>>({});
+  const requestId = useRef(0);
+
+  const reload = useCallback(async () => {
+    const id = ++requestId.current;
+    setLoading(true);
+    try {
+      const loaded = readSettings(await invoke('get_config'));
+      if (id !== requestId.current) return;
+      setSettings(loaded);
+      setError(null);
+    } catch (err) {
+      if (id === requestId.current) setError(err instanceof Error ? err.message : '读取设置失败');
+    } finally {
+      if (id === requestId.current) setLoading(false);
+    }
   }, []);
+
+  useEffect(() => {
+    if (backend.status === 'ready') void reload();
+    else {
+      setLoading(backend.status === 'initializing');
+      setError('正在等待后端连接');
+    }
+    return () => { requestId.current++; };
+  }, [backend.status, reload]);
+
+  useEffect(() => {
+    document.documentElement.lang = settings.language;
+  }, [settings.language]);
 
   // 应用主题设置
   useEffect(() => {
@@ -146,120 +172,46 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     };
   }, [settings.theme]);
 
-  // 更新设置（保存到后端）
-  const updateSettings = async (newSettings: Partial<Settings>) => {
-    const previousSettings = settings;
-    const merged = { ...settings, ...newSettings };
-
-    const normalizedDownloadPath =
-      merged.downloadPath && merged.downloadPath.trim() ? merged.downloadPath : settings.downloadPath;
-
-    const updated: Settings = {
-      ...merged,
-      downloadPath: normalizedDownloadPath,
-    };
-
-    if (!updated.downloadPath || !updated.downloadPath.trim()) {
-      throw new Error('下载保存路径不能为空');
-    }
-
-    if (updated.maxConcurrentDownloads < 1 || updated.maxConcurrentDownloads > 10) {
-      throw new Error('最大并发下载数必须在 1-10 之间');
-    }
-
-    const rollbackBackendConfig = {
-      download: {
-        default_path: previousSettings.downloadPath,
-        default_quality: previousSettings.defaultQuality,
-        default_format: previousSettings.defaultFormat,
-        max_concurrent: previousSettings.maxConcurrentDownloads,
-        auto_subtitle: previousSettings.autoSubtitle,
-        auto_translate: previousSettings.autoTranslate,
-      },
-      app: {
-        theme: previousSettings.theme,
-        language: previousSettings.language,
-      },
-      advanced: {
-        notifications: previousSettings.notifications,
-        auto_update: previousSettings.autoUpdate,
-        save_history: previousSettings.saveHistory,
-      },
-    };
-
-    // 转换为后端格式
-    const backendConfig = {
-      download: {
-        default_path: updated.downloadPath,
-        default_quality: updated.defaultQuality,
-        default_format: updated.defaultFormat,
-        max_concurrent: updated.maxConcurrentDownloads,
-        auto_subtitle: updated.autoSubtitle,
-        auto_translate: updated.autoTranslate,
-      },
-      app: {
-        theme: updated.theme,
-        language: updated.language,
-      },
-      advanced: {
-        notifications: updated.notifications,
-        auto_update: updated.autoUpdate,
-        save_history: updated.saveHistory,
-      }
-    };
-
-    let configUpdated = false;
+  const save = async (command: 'update_config' | 'reset_config', updates?: object) => {
+    const id = ++requestId.current;
+    setWriting(true);
     try {
-      await invoke('update_config', { updates: backendConfig });
-      configUpdated = true;
-
-      if (updated.maxConcurrentDownloads !== previousSettings.maxConcurrentDownloads) {
-        await invoke('update_queue_config', {
-          max_concurrent: updated.maxConcurrentDownloads
-        });
-      }
-
-      setSettings(updated);
-      console.log('✅ 设置已保存到后端');
-    } catch (error) {
-      console.error('❌ 保存设置到后端失败:', error);
-
-      if (configUpdated) {
-        try {
-          await invoke('update_config', { updates: rollbackBackendConfig });
-
-          if (updated.maxConcurrentDownloads !== previousSettings.maxConcurrentDownloads) {
-            await invoke('update_queue_config', {
-              max_concurrent: previousSettings.maxConcurrentDownloads,
-            });
-          }
-        } catch (rollbackError) {
-          console.error('❌ 回滚设置失败:', rollbackError);
-        }
-      }
-
-      await loadSettingsFromBackend();
-      throw error;
+      const response = await invoke(command, updates ? { updates } : undefined);
+      if (id !== requestId.current) throw new Error('连接状态已改变，请重新检查设置');
+      setSettings(readSettings(response));
+      setDraft({});
+      setError(null);
+    } finally {
+      setWriting(false);
     }
   };
 
-  // 重置设置
-  const resetSettings = async () => {
-    try {
-      await invoke('reset_config');
-
-      // 重新加载配置
-      await loadSettingsFromBackend();
-
-      console.log('✅ 设置已重置');
-    } catch (error) {
-      console.error('❌ 重置设置失败:', error);
-      throw error;
-    }
+  // 仅发送实际修改过的字段，避免把旧值写回其他模块刚更新的配置。
+  const updateSettings = async (changes: Partial<Settings>) => {
+    const updates = {
+      download: {
+        default_path: changes.downloadPath?.trim(),
+        default_quality: changes.defaultQuality,
+        default_format: changes.defaultFormat,
+        max_concurrent: changes.maxConcurrentDownloads,
+        auto_subtitle: changes.autoSubtitle,
+        auto_translate: changes.autoTranslate,
+        online_translation_confirmed: changes.autoTranslate,
+      },
+      app: { theme: changes.theme, language: changes.language },
+      advanced: {
+        notifications: changes.notifications,
+        auto_update: changes.autoUpdate,
+        save_history: changes.saveHistory,
+      },
+    };
+    await save('update_config', updates);
   };
+
+  const resetSettings = () => save('reset_config');
 
   return (
-    <SettingsContext.Provider value={{ settings, updateSettings, resetSettings, loading }}>
+    <SettingsContext.Provider value={{ settings, updateSettings, resetSettings, loading, writing, error, reload, draft, setDraft }}>
       {children}
     </SettingsContext.Provider>
   );

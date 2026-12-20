@@ -7,30 +7,15 @@ from sqlalchemy.pool import NullPool
 from sqlalchemy import text
 from pathlib import Path
 import logging
-import sys
-import os
+from src.core.config_manager import DATA_DIR as APP_DATA_DIR
 
 logger = logging.getLogger(__name__)
 
-# 获取正确的数据目录（支持打包后的环境）
-def get_data_dir() -> Path:
-    """获取数据目录（与 main.py 保持一致）"""
-    if getattr(sys, 'frozen', False):
-        # PyInstaller 打包后的环境 - 使用用户数据目录
-        if sys.platform == 'win32':
-            appdata = os.environ.get('APPDATA', os.path.expanduser('~'))
-            base_dir = Path(appdata) / 'VidFlow'
-        elif sys.platform == 'darwin':
-            base_dir = Path.home() / 'Library' / 'Application Support' / 'VidFlow'
-        else:
-            base_dir = Path.home() / '.local' / 'share' / 'VidFlow'
-    else:
-        # 开发环境
-        base_dir = Path(__file__).parent.parent.parent
 
-    data_dir = base_dir / "data"
-    data_dir.mkdir(parents=True, exist_ok=True)
-    return data_dir
+def get_data_dir() -> Path:
+    APP_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    return APP_DATA_DIR
+
 
 # 创建数据目录
 DATA_DIR = get_data_dir()
@@ -81,6 +66,21 @@ async def init_database():
 
             # 创建所有表
             await conn.run_sync(Base.metadata.create_all)
+
+            # 旧任务保留原有历史。关闭历史后，仅在任务运行期间保留调度所需的记录。
+            columns = await conn.execute(text("PRAGMA table_info(download_tasks)"))
+            if "save_history" not in {row[1] for row in columns}:
+                await conn.execute(text(
+                    "ALTER TABLE download_tasks ADD COLUMN save_history INTEGER NOT NULL DEFAULT 1"
+                ))
+            await conn.execute(text("""
+                CREATE TRIGGER IF NOT EXISTS discard_private_download
+                AFTER UPDATE OF status ON download_tasks
+                WHEN NEW.save_history = 0 AND NEW.status IN ('completed','failed','cancelled','encrypted')
+                BEGIN
+                    DELETE FROM download_tasks WHERE id = NEW.id;
+                END
+            """))
 
             try:
                 result = await conn.execute(text("PRAGMA table_info(subtitle_tasks)"))

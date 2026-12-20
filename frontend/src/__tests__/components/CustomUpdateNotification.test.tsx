@@ -17,6 +17,18 @@ describe('update install result handling', () => {
       installUpdate, downloadUpdate, cancelUpdateDownload: vi.fn().mockResolvedValue({ success: true }), platform: 'win32'
     } as unknown as NonNullable<Window['electron']>;
   });
+  it('restores an update found before the notification mounted', () => {
+    window.electron!.invoke = vi.fn(async (channel: string) => {
+      if (channel === 'custom-update-ready') {
+        callbacks.get('update-available')?.(release);
+        callbacks.get('update-downloaded')?.({ version: release.latest_version, type: 'full' });
+      }
+    });
+    render(<CustomUpdateNotification />);
+    expect(screen.getByText('VidFlow 2.0.0')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '立即重启' })).toBeInTheDocument();
+    expect(installUpdate).not.toHaveBeenCalled();
+  });
   const ready = () => {
     render(<CustomUpdateNotification />);
     act(() => { callbacks.get('update-available')!(release); callbacks.get('update-downloaded')!({ type: 'full', version: '2.0.0' }); });
@@ -26,6 +38,16 @@ describe('update install result handling', () => {
     ready(); fireEvent.click(screen.getByRole('button', { name: '立即重启' }));
     await waitFor(() => expect(toast.error).toHaveBeenCalledWith('重启更新失败', { description: 'Installer launch failed' }));
     expect(screen.getByRole('button', { name: '立即重启' })).toBeInTheDocument();
+  });
+  it('offers a fresh download when the verified installer is no longer usable', async () => {
+    installUpdate.mockResolvedValue({ success: false, requiresDownload: true, error: 'Installer integrity verification failed' });
+    ready();
+    fireEvent.click(screen.getByRole('button', { name: '立即重启' }));
+    const download = await screen.findByRole('button', { name: '下载更新' });
+    expect(screen.queryByRole('button', { name: '立即重启' })).not.toBeInTheDocument();
+    downloadUpdate.mockResolvedValue({ success: true });
+    fireEvent.click(download);
+    expect(downloadUpdate).toHaveBeenCalledOnce();
   });
   it('does not leave a stale install action after the release becomes unavailable', () => {
     ready(); act(() => callbacks.get('update-not-available')!({ status: 'rollout_blocked', rollout_message: '发布已暂停' }));

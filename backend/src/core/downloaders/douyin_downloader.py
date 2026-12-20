@@ -6,17 +6,15 @@
 import asyncio
 import logging
 import os
-import re
 import json
 import sys
 from typing import Dict, Any, Optional, Callable
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import unquote
 import httpx
 
-from src.core.cookie_storage import cookiefile_for_ytdlp, write_cookie_file
-from .base_downloader import BaseDownloader
+from src.core.cookie_storage import cookiefile_for_ytdlp
+from .base_downloader import BaseDownloader, detect_platform
 from .proxy_config import get_proxy_url
 
 logger = logging.getLogger(__name__)
@@ -109,18 +107,14 @@ class DouyinDownloader(BaseDownloader):
     @staticmethod
     def supports_url(url: str) -> bool:
         """检查是否支持该URL"""
-        url_lower = url.lower()
-        return any([
-            'douyin.com' in url_lower,
-            'tiktok.com' in url_lower,
-            'v.douyin.com' in url_lower,  # 短链接
-        ])
+        return detect_platform(url) in ('douyin', 'tiktok')
 
     async def get_video_info(self, url: str) -> Dict[str, Any]:
         """获取抖音/TikTok视频信息"""
         try:
             logger.info(f"[DouyinDownloader] get_video_info called for: {url}")
 
+            platform_name = "TikTok" if detect_platform(url) == "tiktok" else "抖音"
             # 检查缓存
             cached_info = self._get_cached_info(url)
             if cached_info:
@@ -135,7 +129,7 @@ class DouyinDownloader(BaseDownloader):
             video_data = await self._get_video_info_with_playwright(resolved_url)
 
             if not video_data:
-                raise Exception("无法获取视频信息，请确保已配置有效的抖音 Cookie")
+                raise Exception(f"无法获取视频信息，请确保已配置有效的{platform_name} Cookie")
 
             # 解析视频信息
             result = self._parse_video_data(video_data, resolved_url)
@@ -154,7 +148,7 @@ class DouyinDownloader(BaseDownloader):
             elif "timeout" in error_str.lower():
                 raise Exception(f"获取视频信息超时，请检查网络连接")
             elif "cookie" in error_str.lower():
-                raise Exception(f"Cookie 无效或已过期，请重新配置抖音 Cookie")
+                raise Exception(f"Cookie 无效或已过期，请重新配置{platform_name} Cookie")
             else:
                 raise Exception(f"获取视频信息失败: {error_str}")
 
@@ -254,7 +248,7 @@ class DouyinDownloader(BaseDownloader):
                         break
 
         # 获取 Cookie
-        cookie_path = self._get_douyin_cookie_path()
+        cookie_path = self._get_cookie_path(url)
         cookies = []
 
         if cookie_path:
@@ -428,7 +422,7 @@ class DouyinDownloader(BaseDownloader):
             'description': detail.get('desc', ''),
             'formats': formats,
             'video_urls': video_urls,
-            'platform': 'tiktok' if 'tiktok.com' in url else 'douyin',
+            'platform': detect_platform(url),
             'raw_info': detail
         }
 
@@ -453,76 +447,14 @@ class DouyinDownloader(BaseDownloader):
             # 选择视频 URL
             video_url = info['video_urls'][0]
 
-            # 确定输出格式
-            output_format = 'mp4'
-            if format_id:
-                fid = str(format_id).strip().lower()
-                if fid in ('mp4', 'mkv', 'webm', 'mp3'):
-                    output_format = fid
-
-            # 构建安全的文件名
-            safe_title = self._sanitize_filename(info['title'])
-            timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-            output_filename = f"{safe_title}_{timestamp}.{output_format}"
-            actual_output_path = output_path or str(self.output_dir)
-            full_output_path = Path(actual_output_path) / output_filename
-
-            # 确保输出目录存在
-            full_output_path.parent.mkdir(parents=True, exist_ok=True)
-
-            # 下载视频
-            logger.info(f"[DouyinDownloader] Downloading video to: {full_output_path}")
-
             headers = {
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-                'Referer': 'https://www.douyin.com/',
+                'Referer': 'https://www.tiktok.com/' if detect_platform(url) == 'tiktok' else 'https://www.douyin.com/',
             }
-
-            # TikTok 需要代理，抖音不需要
-            proxy_url = get_proxy_url() if 'tiktok.com' in url.lower() else None
-
-            async with httpx.AsyncClient(headers=headers, follow_redirects=True, timeout=300, proxy=proxy_url) as client:
-                async with client.stream('GET', video_url) as response:
-                    total_size = int(response.headers.get('content-length', 0))
-                    downloaded = 0
-                    start_time = datetime.now()
-                    last_downloaded = 0
-                    last_time = start_time
-
-                    with open(full_output_path, 'wb') as f:
-                        async for chunk in response.aiter_bytes(chunk_size=8192):
-                            f.write(chunk)
-                            downloaded += len(chunk)
-
-                            if progress_callback and total_size > 0:
-                                current_time = datetime.now()
-                                time_diff = (current_time - last_time).total_seconds()
-
-                                # 计算速度（每0.5秒更新一次）
-                                if time_diff >= 0.5:
-                                    bytes_diff = downloaded - last_downloaded
-                                    speed = bytes_diff / time_diff if time_diff > 0 else 0
-                                    last_downloaded = downloaded
-                                    last_time = current_time
-                                else:
-                                    speed = 0
-
-                                # 计算 ETA
-                                remaining = total_size - downloaded
-                                eta = int(remaining / speed) if speed > 0 else 0
-
-                                percentage = (downloaded / total_size) * 100
-                                await progress_callback({
-                                    'task_id': task_id,
-                                    'status': 'downloading',
-                                    'progress': round(percentage, 2),
-                                    'downloaded': downloaded,
-                                    'total': total_size,
-                                    'speed': speed,
-                                    'eta': eta,
-                                })
-
-            logger.info(f"[DouyinDownloader] Download completed: {full_output_path}")
+            full_output_path = await self._download_direct(
+                video_url, info['title'], output_path, format_id, headers, progress_callback, task_id,
+                proxy=get_proxy_url() if detect_platform(url) == 'tiktok' else None,
+            )
 
             if progress_callback:
                 await progress_callback({
@@ -565,7 +497,7 @@ class DouyinDownloader(BaseDownloader):
                 }
 
                 # TikTok 短链接需要代理
-                proxy_url = get_proxy_url() if 'tiktok.com' in url.lower() else None
+                proxy_url = get_proxy_url() if detect_platform(url) == 'tiktok' else None
 
                 async with httpx.AsyncClient(follow_redirects=True, timeout=10.0, headers=headers, proxy=proxy_url) as client:
                     response = await client.get(url)
@@ -579,23 +511,11 @@ class DouyinDownloader(BaseDownloader):
 
         return url
 
-    def _get_douyin_cookie_path(self) -> Optional[Path]:
-        """获取抖音 Cookie 文件路径"""
-        # 使用统一的 Cookie 目录获取函数（支持打包环境）
-        from .cookie_manager import get_cookie_base_dir
-        cookie_dir = get_cookie_base_dir()
-        cookie_file = cookie_dir / "douyin_cookies.txt"
+    @staticmethod
+    def _get_cookie_path(url: str) -> Optional[Path]:
+        from .cookie_manager import get_cookie_path_for_platform
 
-        logger.debug(f"[DouyinDownloader] Looking for cookie at: {cookie_file}")
-
-        if cookie_file.exists():
-            logger.info(f"[DouyinDownloader] Found douyin cookie: {cookie_file}")
-            return cookie_file
-
-        tiktok_cookie_file = cookie_dir / "tiktok_cookies.txt"
-        if tiktok_cookie_file.exists():
-            logger.info(f"[DouyinDownloader] Found tiktok cookie: {tiktok_cookie_file}")
-            return tiktok_cookie_file
-
-        logger.warning(f"[DouyinDownloader] No cookie file found in: {cookie_dir}")
-        return None
+        platform = detect_platform(url)
+        if platform not in ('douyin', 'tiktok'):
+            return None
+        return get_cookie_path_for_platform(platform)

@@ -116,3 +116,12 @@ class TestChannelsDiagnosticLogs:
         assert payload["statistics"]["diagnostic_log_matches"] == 1
         assert payload["statistics"]["renderer_recycle_attempted"] is True
         assert payload["statistics"]["renderer_recycle_reason"] == "channels_web_activity_without_injection"
+
+        fake_sniffer.get_runtime_statistics = lambda: {
+            "renderer_recycle_attempted": True,
+            "renderer_recycle_completed": True,
+            "renderer_recycle_reason": "startup_missing_channels_injection",
+        }
+        refreshed = await channels._build_frontend_diagnostics_payload()
+        assert any("已刷新微信页面" in message for message in refreshed["recent_errors"])
+        assert not any("只记录" in message for message in refreshed["recent_errors"])

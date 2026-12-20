@@ -30,6 +30,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { DownloadTaskCard } from './DownloadTaskCard';
+import { DeleteTaskDialog } from './DeleteTaskDialog';
 import { getProxiedImageUrl, handleImageError } from '../utils/imageProxy';
 
 // 格式化时长（秒 -> 分:秒 或 时:分:秒）
@@ -61,6 +62,7 @@ const platformConfig: Record<string, { icon: any, color: string, name: string }>
   twitter: { icon: PlayCircle, color: 'bg-sky-500', name: 'Twitter/X' },
   instagram: { icon: PlayCircle, color: 'bg-pink-600', name: 'Instagram' },
   facebook: { icon: PlayCircle, color: 'bg-blue-700', name: 'Facebook' },
+  vimeo: { icon: PlayCircle, color: 'bg-blue-500', name: 'Vimeo' },
   generic: { icon: Globe, color: 'bg-gray-500', name: '通用下载' }
 };
 
@@ -77,22 +79,47 @@ export const PLATFORMS_REQUIRING_COOKIE = [
   'instagram'    // Instagram
 ];
 
-// 平台检测函数（与后端 downloader_factory.py 保持一致）
+const platformHosts = new Map([
+  ['youtube.com', 'youtube'],
+  ['youtu.be', 'youtube'],
+  ['bilibili.com', 'bilibili'],
+  ['b23.tv', 'bilibili'],
+  ['douyin.com', 'douyin'],
+  ['tiktok.com', 'tiktok'],
+  ['xiaohongshu.com', 'xiaohongshu'],
+  ['xhslink.com', 'xiaohongshu'],
+  ['xinpianchang.com', 'xinpianchang'],
+  ['weixin.qq.com', 'weixin'],
+  ['finder.video.qq.com', 'weixin'],
+  ['finder.video.wechat.com', 'weixin'],
+  ['v.qq.com', 'tencent'],
+  ['youku.com', 'youku'],
+  ['iqiyi.com', 'iqiyi'],
+  ['vimeo.com', 'vimeo'],
+  ['twitter.com', 'twitter'],
+  ['x.com', 'twitter'],
+  ['instagram.com', 'instagram'],
+  ['facebook.com', 'facebook'],
+]);
+
 export function detectPlatform(url: string): string {
-  const urlLower = url.toLowerCase();
-  if (urlLower.includes('youtube.com') || urlLower.includes('youtu.be')) return 'youtube';
-  if (urlLower.includes('bilibili.com') || urlLower.includes('b23.tv')) return 'bilibili';
-  if (urlLower.includes('douyin.com') || urlLower.includes('v.douyin.com')) return 'douyin';
-  if (urlLower.includes('tiktok.com')) return 'tiktok';
-  if (urlLower.includes('xiaohongshu.com') || urlLower.includes('xhslink.com')) return 'xiaohongshu';
-  if (urlLower.includes('xinpianchang.com')) return 'xinpianchang';
-  if (urlLower.includes('weixin') || urlLower.includes('qq.com/channels')) return 'weixin';
-  if (urlLower.includes('v.qq.com')) return 'tencent';
-  if (urlLower.includes('youku.com')) return 'youku';
-  if (urlLower.includes('iqiyi.com')) return 'iqiyi';
-  if (urlLower.includes('twitter.com') || urlLower.includes('x.com')) return 'twitter';
-  if (urlLower.includes('instagram.com')) return 'instagram';
-  if (urlLower.includes('facebook.com')) return 'facebook';
+  try {
+    const parsed = new URL(url);
+    if (!['http:', 'https:'].includes(parsed.protocol)) return 'generic';
+    let host = parsed.hostname.toLowerCase().replace(/\.+$/, '');
+    if ((host === 'qq.com' || host.endsWith('.qq.com')) && /^\/channels(?:\/|$)/i.test(parsed.pathname)) {
+      return 'weixin';
+    }
+    while (host) {
+      const platform = platformHosts.get(host);
+      if (platform) return platform;
+      const dot = host.indexOf('.');
+      if (dot < 0) break;
+      host = host.slice(dot + 1);
+    }
+  } catch {
+    return 'generic';
+  }
   return 'generic';
 }
 
@@ -126,6 +153,7 @@ const DEFAULT_VIDEO_QUALITY_OPTIONS: VideoQualityOption[] = [
   { value: '1080p', label: '1080p' },
   { value: '720p', label: '720p' },
   { value: '480p', label: '480p' },
+  { value: '360p', label: '360p' },
   { value: 'audio', label: '仅音频' },
 ];
 
@@ -188,6 +216,7 @@ export function DownloadManager({ onNavigateToSettings }: DownloadManagerProps =
   const { settings } = useSettings();
   const {
     downloads: currentTasks,
+    downloadError,
     refreshDownloads,
     videoInfoState,
     setVideoInfoUrl,
@@ -206,18 +235,30 @@ export function DownloadManager({ onNavigateToSettings }: DownloadManagerProps =
   // 本地状态
   const [selectedQuality, setSelectedQuality] = useState(settings.defaultQuality || 'best');
   const [selectedFormat, setSelectedFormat] = useState(settings.defaultFormat || 'mp4');
+  const audioFormat = selectedFormat === 'm4a' ? 'm4a' : 'mp3';
+  const audioOnly = selectedQuality === 'audio' || selectedFormat === 'mp3' || selectedFormat === 'm4a';
   const [loading, setLoading] = useState(false); // downloading state
   const [thumbnailError, setThumbnailError] = useState(false); // thumbnail load error
+  const [pendingDeleteTask, setPendingDeleteTask] = useState<DownloadTask | null>(null);
   const qualityOptions = getAvailableVideoQualityOptions(videoInfo?.platform, videoInfo?.formats);
+
+  useEffect(() => {
+    setSelectedQuality(settings.defaultQuality || 'best');
+    setSelectedFormat(settings.defaultFormat || 'mp4');
+  }, [settings.defaultQuality, settings.defaultFormat]);
 
   useEffect(() => {
     if (!videoInfo) return;
     const options = getAvailableVideoQualityOptions(videoInfo.platform, videoInfo.formats);
     setSelectedQuality(current => resolveVideoQualitySelection(current, options));
-  }, [videoInfo]);
+  }, [videoInfo, settings.defaultQuality]);
 
   // 设置 URL
   const setUrl = (newUrl: string) => {
+    if (newUrl !== url) {
+      setSelectedQuality(settings.defaultQuality || 'best');
+      setSelectedFormat(settings.defaultFormat || 'mp4');
+    }
     setVideoInfoUrl(newUrl);
   };
 
@@ -319,6 +360,8 @@ export function DownloadManager({ onNavigateToSettings }: DownloadManagerProps =
       return;
     }
 
+    setVideoInfoLoading(true);
+    setVideoInfo(null);
     // 检测平台
     const platform = detectPlatform(cleanedUrl);
 
@@ -326,19 +369,9 @@ export function DownloadManager({ onNavigateToSettings }: DownloadManagerProps =
     if (PLATFORMS_REQUIRING_COOKIE.includes(platform)) {
       const hasCookie = await checkCookieStatus(platform);
       if (!hasCookie) {
-        const platformNames: Record<string, string> = {
-          douyin: '抖音',
-          tiktok: 'TikTok',
-          xiaohongshu: '小红书',
-          xinpianchang: '新片场',
-          instagram: 'Instagram',
-          twitter: 'Twitter/X'
-        };
-        setVideoCookieWarning({
-          platform,
-          platformName: platformNames[platform] || platform
-        });
-        toast.warning(`${platformNames[platform]} 需要配置Cookie`, {
+        const platformName = getPlatformConfig(platform).name;
+        setVideoCookieWarning({ platform, platformName });
+        toast.warning(`${platformName} 可能需要配置 Cookie`, {
           description: '点击下方提示配置Cookie以获取更好的下载体验'
         });
       } else {
@@ -348,11 +381,10 @@ export function DownloadManager({ onNavigateToSettings }: DownloadManagerProps =
       setVideoCookieWarning(null);
     }
 
-    setVideoInfoLoading(true);
     setThumbnailError(false); // 重置缩略图错误状态
     try {
       const info = await invoke('get_video_info', { url: cleanedUrl });
-      setVideoInfo(info as VideoInfo);
+      setVideoInfo(info as VideoInfo, cleanedUrl);
       toast.success('视频信息获取成功');
     } catch (error: any) {
       if (isXinpianchangSecurityError(platform, error)) {
@@ -373,6 +405,7 @@ export function DownloadManager({ onNavigateToSettings }: DownloadManagerProps =
 
   // 开始下载
   const handleDownload = async () => {
+    if (infoLoading || !videoInfo) return;
     const cleanedUrl = cleanUrl(url);
 
     // 更新输入框
@@ -397,11 +430,13 @@ export function DownloadManager({ onNavigateToSettings }: DownloadManagerProps =
     try {
       const result = await invoke('start_download', {
         url: cleanedUrl,
-        quality: selectedQuality,
-        format_id: selectedFormat,
+        quality: audioOnly ? 'audio' : selectedQuality,
+        format_id: audioOnly ? audioFormat : selectedFormat,
         output_path: settings.downloadPath || undefined, // 使用设置中的下载路径
       });
-      toast.success(`下载任务已创建！任务ID: ${result.task_id}`);
+      toast.success('已加入下载队列', {
+        description: result?.video_info?.title || videoInfo?.title || undefined,
+      });
       clearVideoInfo(); // 清空全局状态
       await refreshDownloads();
     } catch (error: any) {
@@ -413,10 +448,18 @@ export function DownloadManager({ onNavigateToSettings }: DownloadManagerProps =
     }
   };
 
-  // 删除任务（同时删除本机文件）
-  const handleDeleteTask = async (taskId: string) => {
+  // 删除任务（先确认，可选是否同时删除本机文件）
+  const handleDeleteTask = (taskId: string) => {
+    const task = currentTasks.find(t => t.task_id === taskId);
+    if (task) setPendingDeleteTask(task);
+  };
+
+  const confirmDeleteTask = async (deleteFile: boolean) => {
+    const taskId = pendingDeleteTask?.task_id;
+    setPendingDeleteTask(null);
+    if (!taskId) return;
     try {
-      const res: any = await invoke('delete_download_task', { task_id: taskId });
+      const res: any = await invoke('delete_download_task', { task_id: taskId, delete_file: deleteFile });
       const fileDeleted = res?.file_deleted;
       toast.success(fileDeleted ? '任务和文件已删除' : '任务已删除');
       await refreshDownloads();
@@ -461,18 +504,16 @@ export function DownloadManager({ onNavigateToSettings }: DownloadManagerProps =
   // 重试失败的任务
   const handleRetryTask = async (task: DownloadTask) => {
     try {
-      // 先删除失败的任务
-      await invoke('delete_download_task', { task_id: task.task_id });
-
-      // 重新提交下载
-      const result = await invoke('start_download', {
+      // 先重新提交下载，成功后再删除旧任务，避免提交失败时丢失原任务
+      await invoke('start_download', {
         url: task.url,
         quality: task.quality || 'best',
         format_id: task.format_id,
-        output_path: settings.downloadPath || undefined,
+        output_path: task.output_path || settings.downloadPath || undefined,
       });
+      await invoke('delete_download_task', { task_id: task.task_id });
 
-      toast.success(`任务已重新提交！任务ID: ${result.task_id}`);
+      toast.success('任务已重新加入下载队列');
       await refreshDownloads();
     } catch (error: any) {
       toast.error('重试失败', {
@@ -521,14 +562,14 @@ export function DownloadManager({ onNavigateToSettings }: DownloadManagerProps =
                     setUrl(cleaned);
                   }
                 }}
-                onPaste={() => {
-                  // 粘贴时自动清理 URL
-                  setTimeout(() => {
-                    const cleaned = cleanUrl(url);
-                    if (cleaned !== url) {
-                      setUrl(cleaned);
-                    }
-                  }, 0);
+                onPaste={(e) => {
+                  // 粘贴分享文本时直接提取其中的链接
+                  const pasted = e.clipboardData.getData('text');
+                  const cleaned = cleanUrl(pasted);
+                  if (cleaned !== pasted.trim() && isValidUrl(cleaned)) {
+                    e.preventDefault();
+                    setUrl(cleaned);
+                  }
                 }}
                 className={url.trim() && !isValidUrl(cleanUrl(url)) ? 'border-destructive' : ''}
               />
@@ -547,7 +588,7 @@ export function DownloadManager({ onNavigateToSettings }: DownloadManagerProps =
                 )}
               </Button>
             </div>
-            {url.trim() && !isValidUrl(url.trim()) && (
+            {url.trim() && !isValidUrl(cleanUrl(url)) && (
               <p className="text-sm text-destructive flex items-center gap-1">
                 <AlertCircle className="size-3" />
                 请输入有效的视频链接（需以 http:// 或 https:// 开头）
@@ -563,7 +604,7 @@ export function DownloadManager({ onNavigateToSettings }: DownloadManagerProps =
                     <h4 className="font-semibold text-amber-900 dark:text-amber-100 mb-1">
                       {cookieWarning.reason === 'security_check'
                         ? '新片场需要完成安全验证'
-                        : `${cookieWarning.platformName} 需要配置 Cookie`}
+                        : `${cookieWarning.platformName} 可能需要配置 Cookie`}
                     </h4>
                     <p className="text-sm text-amber-800 dark:text-amber-200 mb-2">
                       {cookieWarning.reason === 'security_check' ? (
@@ -674,7 +715,10 @@ export function DownloadManager({ onNavigateToSettings }: DownloadManagerProps =
               <div className="flex gap-2">
                 <div className="flex-1">
                   <Label>视频质量</Label>
-                  <Select value={selectedQuality} onValueChange={setSelectedQuality}>
+                  <Select value={audioOnly ? 'audio' : selectedQuality} onValueChange={quality => {
+                    setSelectedQuality(quality);
+                    if (quality !== 'audio' && audioOnly) setSelectedFormat('mp4');
+                  }}>
                     <SelectTrigger>
                       <SelectValue />
                     </SelectTrigger>
@@ -690,7 +734,10 @@ export function DownloadManager({ onNavigateToSettings }: DownloadManagerProps =
 
                 <div className="flex-1">
                   <Label>格式</Label>
-                  <Select value={selectedFormat} onValueChange={setSelectedFormat}>
+                  <Select value={audioOnly ? audioFormat : selectedFormat} onValueChange={format => {
+                    setSelectedFormat(format);
+                    if (format !== 'mp3' && format !== 'm4a' && selectedQuality === 'audio') setSelectedQuality('best');
+                  }}>
                     <SelectTrigger>
                       <SelectValue />
                     </SelectTrigger>
@@ -699,6 +746,7 @@ export function DownloadManager({ onNavigateToSettings }: DownloadManagerProps =
                       <SelectItem value="mkv">MKV</SelectItem>
                       <SelectItem value="webm">WebM</SelectItem>
                       <SelectItem value="mp3">MP3 (音频)</SelectItem>
+                      <SelectItem value="m4a">M4A (音频)</SelectItem>
                     </SelectContent>
                   </Select>
                 </div>
@@ -706,11 +754,15 @@ export function DownloadManager({ onNavigateToSettings }: DownloadManagerProps =
 
               <Button
                 onClick={handleDownload}
-                disabled={loading}
+                disabled={loading || infoLoading}
                 className="w-full"
               >
-                <Download className="mr-2 size-4" />
-                开始下载
+                {loading ? (
+                  <Loader2 className="mr-2 size-4 animate-spin" />
+                ) : (
+                  <Download className="mr-2 size-4" />
+                )}
+                {loading ? '正在创建任务...' : '开始下载'}
               </Button>
             </div>
           )}
@@ -722,7 +774,7 @@ export function DownloadManager({ onNavigateToSettings }: DownloadManagerProps =
         <CardHeader>
           <CardTitle>下载任务</CardTitle>
           <CardDescription>
-            共 {currentTasks.length} 个任务
+            {downloadError ? '下载列表刷新失败，正在重试' : `共 ${currentTasks.length} 个任务`}
           </CardDescription>
         </CardHeader>
         <CardContent>
@@ -730,7 +782,7 @@ export function DownloadManager({ onNavigateToSettings }: DownloadManagerProps =
             {currentTasks.length === 0 ? (
               <div className="text-center py-12 text-muted-foreground">
                 <Download className="size-12 mx-auto mb-4 opacity-20" />
-                <p>暂无下载任务</p>
+                <p>{downloadError ? '暂时无法读取下载任务' : '暂无下载任务'}</p>
               </div>
             ) : (
               <div className="space-y-3">
@@ -758,6 +810,14 @@ export function DownloadManager({ onNavigateToSettings }: DownloadManagerProps =
           </ScrollArea>
         </CardContent>
       </Card>
+
+      <DeleteTaskDialog
+        open={pendingDeleteTask !== null}
+        onOpenChange={(open) => !open && setPendingDeleteTask(null)}
+        titles={pendingDeleteTask ? [pendingDeleteTask.title || pendingDeleteTask.task_id] : []}
+        completedCount={pendingDeleteTask?.status === 'completed' ? 1 : 0}
+        onConfirm={confirmDeleteTask}
+      />
     </div>
   );
 }

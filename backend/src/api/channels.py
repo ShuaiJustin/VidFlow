@@ -18,7 +18,8 @@ from fastapi.responses import FileResponse, Response
 from typing import Any, Dict, List, Optional
 from pydantic import BaseModel
 from pathlib import Path
-from sqlalchemy import desc, or_, select
+from sqlalchemy import desc, or_, select, update
+from ..core.config_manager import get_config_manager
 from urllib.parse import parse_qs, urlparse
 
 from ..core.channels.proxy_sniffer import ProxySniffer, LOCAL_MODE_TARGET_PROCESSES
@@ -927,19 +928,37 @@ def _resolve_download_output_path(
     return str(candidate / filename)
 
 
-async def _update_download_task(task_id: str, **updates: Any) -> Optional[DownloadTask]:
-    """更新下载任务并提交。"""
+def is_channel_task(task: DownloadTask) -> bool:
+    return (task.task_id in _download_tasks or task.task_id.startswith("channels_")
+            or task.platform in _CHANNEL_TASK_PLATFORMS)
+
+
+async def stop_channel_task(task_id: str) -> None:
+    worker = _download_tasks.get(task_id)
+    if worker and not worker.done():
+        if _downloader is not None:
+            try:
+                _downloader.cancel_download(task_id)
+            except Exception:
+                logger.warning("Failed to signal download cancellation: %s", task_id, exc_info=True)
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+
+async def _update_download_task(task_id: str, **updates: Any) -> bool:
+    """用条件更新防止迟到的进度覆盖已完成或已取消的任务。"""
     async with AsyncSessionLocal() as session:
-        result = await session.execute(select(DownloadTask).where(DownloadTask.task_id == task_id))
-        task = result.scalar_one_or_none()
-        if task is None:
-            return None
-
-        for key, value in updates.items():
-            setattr(task, key, value)
-
+        result = await session.execute(
+            update(DownloadTask)
+            .where(DownloadTask.task_id == task_id,
+                   DownloadTask.status.in_(("pending", "downloading", "decrypting", "paused")))
+            .values(**updates)
+        )
         await session.commit()
-        return task
+        if result.rowcount and updates.get("status") in ("completed", "failed"):
+            from src.core.websocket_manager import get_ws_manager
+            await get_ws_manager().send_download_progress(task_id, {"status": updates["status"]})
+        return bool(result.rowcount)
 
 
 def _attach_download_task_callback(task_id: str) -> None:
@@ -1029,7 +1048,7 @@ async def _run_download_task(
             is_encrypted_payload = bool(result.get("encrypted") and not result.get("decrypted"))
             task_error = result.get("decrypt_hint") if is_encrypted_payload else None
             final_status = "encrypted" if is_encrypted_payload else "completed"
-            await _update_download_task(
+            updated = await _update_download_task(
                 task_id,
                 status=final_status,
                 progress=100.0,
@@ -1038,6 +1057,9 @@ async def _run_download_task(
                 filesize=file_size,
                 error_message=task_error,
             )
+            if updated and final_status == "completed":
+                from src.api.subtitle import generate_after_download
+                await generate_after_download(file_path, title)
             logger.info(
                 "Channels download task resolved: task=%s status=%s autoDecrypt=%s decodeKey=%s encryptedPayload=%s decrypted=%s file=%s size=%s hint=%s url=%s",
                 task_id,
@@ -1832,7 +1854,7 @@ async def start_sniffer(request: SnifferStartRequest):
 @router.post("/sniffer/stop")
 async def stop_sniffer():
     """停止嗅探器"""
-    global _active_proxy_port, _system_proxy_enabled
+    global _active_proxy_port
 
     try:
         sniffer = get_sniffer()
@@ -2087,6 +2109,8 @@ async def download_video(request: DownloadRequest):
         preferred_output_path = request.output_path
         if not preferred_output_path and _runtime_config.get("download_dir"):
             preferred_output_path = str(_runtime_config.get("download_dir"))
+        if not preferred_output_path:
+            preferred_output_path = get_config_manager().get("download.default_path")
 
         effective_output_path = _resolve_download_output_path(
             normalized_url,
@@ -2101,6 +2125,7 @@ async def download_video(request: DownloadRequest):
                 url=normalized_url,
                 title=task_title,
                 platform="weixin_channels",
+                save_history=get_config_manager().get("advanced.save_history", True),
                 thumbnail=task_thumbnail,
                 duration=getattr(detected_video, "duration", None) if detected_video else None,
                 quality=quality,
@@ -2148,28 +2173,18 @@ async def cancel_download(request: CancelDownloadRequest):
         if not task_id:
             raise HTTPException(status_code=400, detail="task_id 不能为空")
 
-        active_task = _download_tasks.get(task_id)
-        if active_task and not active_task.done():
-            active_task.cancel()
-
-        try:
-            get_downloader().cancel_download(task_id)
-        except Exception:
-            logger.debug("cancel_download failed for %s", task_id, exc_info=True)
-
         async with AsyncSessionLocal() as session:
             result = await session.execute(select(DownloadTask).where(DownloadTask.task_id == task_id))
             task = result.scalar_one_or_none()
-            if task is None:
+            if task is None or not is_channel_task(task):
                 return {"success": False, "message": "任务不存在"}
-
             if task.status in {"completed", "encrypted", "failed", "cancelled"}:
                 return {"success": False, "message": f"任务当前状态为 {task.status}，无需取消"}
 
-            task.status = "cancelled"
-            task.completed_at = datetime.utcnow()
-            task.error_message = "用户取消下载"
-            await session.commit()
+        await stop_channel_task(task_id)
+        await _update_download_task(
+            task_id, status="cancelled", completed_at=datetime.utcnow(), error_message="用户取消下载"
+        )
 
         return {"success": True, "message": "下载已取消"}
     except HTTPException:
@@ -2204,8 +2219,8 @@ async def get_download_tasks():
 
 
 @router.delete("/download/tasks/{task_id}")
-async def delete_download_task(task_id: str):
-    """删除下载任务"""
+async def delete_download_task(task_id: str, delete_file: bool = False):
+    """删除下载任务（delete_file=True 时同时删除本机文件）"""
     try:
         if not task_id:
             raise HTTPException(status_code=400, detail="task_id 不能为空")
@@ -2241,7 +2256,7 @@ async def delete_download_task(task_id: str):
 
         # 删除本机文件（在线程池中执行，避免阻塞事件循环）
         file_deleted = False
-        if file_path:
+        if file_path and delete_file:
             def _try_delete_file(fp: str) -> bool:
                 from pathlib import Path as _Path
                 p = _Path(fp)
@@ -2822,10 +2837,12 @@ async def _build_frontend_diagnostics_payload() -> Dict[str, Any]:
         statistics.get("renderer_recycle_attempted")
         and not statistics.get("channels_page_injection_at")
     ):
-        recent_errors.append(
-            "已检测到视频号页面可能在嗅探启动前就已打开。VidFlow 已尝试安全刷新微信页面渲染进程；"
-            "如果当前仍未捕获到页面请求，说明视频号页面还没有重新走代理链路。"
-        )
+        if statistics.get("renderer_recycle_completed"):
+            recent_errors.append("已刷新微信页面渲染进程，尚未检测到视频号页面。请重新打开视频号页面。")
+        elif statistics.get("renderer_recycle_reason") == "startup_missing_channels_injection":
+            recent_errors.append("启动时未能刷新微信页面。请手动重新打开视频号页面。")
+        else:
+            recent_errors.append("视频号页面可能已提前打开。VidFlow 现在只记录该问题，不再自动杀进程。请手动重新打开页面。")
     elif (
         status.state.value == "running"
         and statistics.get("videos_detected", 0) > 0

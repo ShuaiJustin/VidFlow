@@ -1,7 +1,7 @@
 /**
  * 后端连接状态管理 Context
  */
-import { createContext, useContext, useState, useEffect, ReactNode, useCallback } from 'react';
+import { createContext, useContext, useState, useEffect, ReactNode, useCallback, useRef } from 'react';
 import { invoke } from '../components/TauriIntegration';
 
 export type BackendStatus = 'initializing' | 'ready' | 'failed';
@@ -29,21 +29,12 @@ export function BackendProvider({ children }: { children: ReactNode }) {
     retryCount: 0,
   });
 
+  const attempt = useRef(0);
   const checkBackend = useCallback(async () => {
     try {
       // 尝试调用健康检查
-      const response = await invoke('get_system_info');
-
-      if (response) {
-        setState({
-          status: 'ready',
-          retryCount: 0,
-        });
-        console.log('✅ Backend connection established');
-        return true;
-      }
-
-      throw new Error('Backend health check failed');
+      const response = await invoke('check_backend_health');
+      return response?.status === 'healthy' && response?.backend === 'ready';
     } catch (error) {
       console.error('❌ Backend connection check failed:', error);
       return false;
@@ -51,10 +42,7 @@ export function BackendProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const retry = useCallback(async () => {
-    if (state.status === 'initializing') {
-      console.log('⏳ Backend is already initializing, please wait...');
-      return;
-    }
+    const current = ++attempt.current;
 
     setState(prev => ({
       ...prev,
@@ -66,9 +54,12 @@ export function BackendProvider({ children }: { children: ReactNode }) {
     for (let i = 0; i < MAX_RETRIES; i++) {
       console.log(`🔄 Retry attempt ${i + 1}/${MAX_RETRIES}...`);
 
+      if (current !== attempt.current) return;
       const success = await checkBackend();
+      if (current !== attempt.current) return;
 
       if (success) {
+        setState({ status: 'ready', retryCount: 0 });
         return;
       }
 
@@ -89,12 +80,13 @@ export function BackendProvider({ children }: { children: ReactNode }) {
       retryCount: MAX_RETRIES,
       lastRetryTime: Date.now(),
     });
-  }, [checkBackend, state.status]);
+  }, [checkBackend]);
 
   // 初始化时检查后端
   useEffect(() => {
-    retry();
-  }, []);
+    void retry();
+    return () => { attempt.current++; };
+  }, [retry]);
 
   return (
     <BackendContext.Provider value={{ state, retry }}>

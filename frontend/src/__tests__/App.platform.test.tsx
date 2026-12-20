@@ -10,9 +10,9 @@ vi.mock('../contexts/BackendContext', () => ({
   BackendProvider: ({ children }: { children: ReactNode }) => children,
   useBackend: () => ({ state: { status: 'ready' }, retry: vi.fn() }),
 }));
-vi.mock('../contexts/SettingsContext', () => ({ SettingsProvider: ({ children }: { children: ReactNode }) => children }));
+vi.mock('../contexts/SettingsContext', () => ({ useSettings: () => ({ settings: { language: "zh-CN", theme: "light" } }), SettingsProvider: ({ children }: { children: ReactNode }) => children }));
 vi.mock('../contexts/InstallProgressContext', () => ({ InstallProgressProvider: ({ children }: { children: ReactNode }) => children }));
-vi.mock('../contexts/TaskProgressContext', () => ({ TaskProgressProvider: ({ children }: { children: ReactNode }) => children }));
+vi.mock('../contexts/TaskProgressContext', () => ({ useTaskProgress: () => ({ downloads: [] }), TaskProgressProvider: ({ children }: { children: ReactNode }) => children }));
 vi.mock('../components/ContextMenu', () => ({ ContextMenuProvider: ({ children }: { children: ReactNode }) => children }));
 vi.mock('../components/DownloadManager', () => ({ DownloadManager: () => <div>下载内容</div> }));
 vi.mock('../components/TaskManager', () => ({ TaskManager: () => null }));

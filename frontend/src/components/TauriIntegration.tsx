@@ -4,6 +4,7 @@
  */
 import { createContext, useContext, ReactNode, useState, useEffect } from 'react';
 import axios from 'axios';
+import type { DownloadTask } from '../contexts/TaskProgressContext';
 import type { SnifferStatusResponse, DetectedVideo } from '../types/channels';
 
 // Extend Window for timeout warning flags.
@@ -27,16 +28,23 @@ let backendPortListenersRegistered = false;
 // The backend permits up to 180 seconds for a first-time WebDriver download.
 export const CONTROLLED_BROWSER_START_TIMEOUT_MS = 210_000;
 
+function cookieError(data: { error?: string; error_code?: string; should_reset?: boolean }, fallback: string) {
+  return Object.assign(new Error(data.error || fallback), {
+    error_code: data.error_code,
+    should_reset: data.should_reset,
+  });
+}
+
 const api = axios.create({
   baseURL: API_BASE,
   timeout: 60000,
   withCredentials: true,
 });
 
-function setBackendApiBase(host: string, port: number) {
+function setBackendApiBase(host: string, port: number, ready = true) {
   API_BASE = `http://${host}:${port}`;
   api.defaults.baseURL = API_BASE;
-  portInitialized = true;
+  portInitialized = ready;
 }
 
 function clearBackendApiBase() {
@@ -110,14 +118,14 @@ async function initializeBackendPort(): Promise<boolean> {
       console.log('📡 Backend config received:', config);
 
       if (config && config.port && config.ready) {
-        setBackendApiBase(config.host || '127.0.0.1', config.port);
+        setBackendApiBase(config.host || '127.0.0.1', config.port, false);
 
         // 验证后端真的可以响应
         console.log('🔍 Verifying backend health...');
         try {
           // Use the backend health endpoint to verify the port is actually ready.
           const healthCheck = await api.get('/health', { timeout: 5000 });
-          if (healthCheck.status === 200) {
+          if (healthCheck.status === 200 && healthCheck.data?.status === 'healthy' && healthCheck.data?.backend === 'ready') {
             portInitialized = true;
             initializationInProgress = false;
             console.log('[Backend] API URL initialized and verified:', API_BASE);
@@ -207,10 +215,6 @@ api.interceptors.response.use(
       console.error('[API] Request failed:', error.message);
     }
 
-    // Log backend response details when they are available.
-    if (!silent && error.response?.data) {
-      console.error('[API] Backend error details:', error.response.data);
-    }
 
     if (!silent && (error.code === 'ERR_NETWORK' || error.code === 'ECONNREFUSED')) {
       console.error('[API] Backend connection refused. Backend might not be ready yet.');
@@ -366,7 +370,7 @@ function getAxiosErrorMessage(error: any, fallback: string): string {
 export async function invoke(command: string, args?: any): Promise<any> {
   // Keep noisy debug logs limited to development usage.
   if (import.meta.env.DEV) {
-    console.debug(`[invoke] ${command}`, args);
+    console.debug(`[invoke] ${command}`);
   }
 
   if (!portInitialized) {
@@ -401,15 +405,21 @@ export async function invoke(command: string, args?: any): Promise<any> {
 
     // 获取下载任务列表
     'get_download_tasks': async () => {
-      try {
-        const res = await api.get('/api/v1/downloads/tasks');
-        console.log('[DEBUG] get_download_tasks response:', res.data);
-        const tasks = res.data?.tasks || [];
-        return tasks;
-      } catch (error) {
-        console.error('[ERROR] Failed to get download tasks:', error);
-        return [];
-      }
+      const tasks = new Map<string, DownloadTask>();
+      let offset = 0;
+      const limit = 200;
+      let total: number;
+      do {
+        const { data } = await api.get('/api/v1/downloads/tasks', { params: { offset, limit } });
+        if (!Array.isArray(data?.tasks) || !Number.isInteger(data.total)) {
+          throw new Error('下载任务列表格式错误');
+        }
+        total = data.total;
+        for (const task of data.tasks) tasks.set(task.task_id, task);
+        offset += data.tasks.length;
+        if (!data.tasks.length) break;
+      } while (offset < total);
+      return [...tasks.values()];
     },
 
     // Get a single task status.
@@ -418,17 +428,18 @@ export async function invoke(command: string, args?: any): Promise<any> {
       return res.data.task;
     },
 
-    // 删除任务（同时删除本机文件）
+    // 删除任务（delete_file 为 true 时同时删除本机文件）
     'delete_download_task': async () => {
       const res = await api.delete(`/api/v1/downloads/tasks/${args?.task_id}`, {
-        params: { delete_file: true },
+        params: { delete_file: args?.delete_file === true },
       });
       return res.data;
     },
 
     // 取消任务
     'cancel_download_task': async () => {
-      await api.post(`/api/v1/downloads/tasks/${args?.task_id}/cancel`);
+      const { data } = await api.post(`/api/v1/downloads/tasks/${args?.task_id}/cancel`);
+      if (data?.status === 'warning') throw new Error(data.message || '任务已结束');
       return { success: true };
     },
 
@@ -445,39 +456,21 @@ export async function invoke(command: string, args?: any): Promise<any> {
     },
 
     // 系统信息
+    'check_backend_health': async () => {
+      const res = await api.get('/health', { timeout: 5000 });
+      return res.data;
+    },
     'get_system_info': async () => {
-      try {
-        const res = await api.get('/api/v1/system/info');
-        return res.data;
-      } catch (error) {
-        // Fall back to mock data when the backend endpoint is unavailable.
-        return {
-          cpu_usage: Math.random() * 30 + 10,
-          memory_usage: Math.random() * 40 + 20,
-          disk_usage: Math.random() * 50 + 30,
-          network_speed: { download: 0, upload: 0 },
-          active_tasks: 0,
-          queue_size: 0,
-          total_downloads: 0,
-          backend_status: 'online',
-          uptime: '0h 0m'
-        };
-      }
+      const res = await api.get('/api/v1/system/info');
+      return res.data;
     },
 
-    // Queue status (mock fallback).
     'get_queue_status': async () => {
-      try {
-        const tasks = await api.get('/api/v1/downloads/tasks');
-        console.log('[DEBUG] get_queue_status response:', tasks.data);
-        const downloading = tasks.data?.tasks?.filter((t: any) =>
-          t.status === 'downloading' || t.status === 'pending'
-        ).length || 0;
-        return [downloading];
-      } catch (error) {
-        console.error('[ERROR] Failed to get queue status:', error);
-        return [0];
-      }
+      const counts = await Promise.all(['downloading', 'pending'].map(async status => {
+        const { data } = await api.get('/api/v1/downloads/tasks', { params: { status, limit: 1 } });
+        return data.total;
+      }));
+      return [counts[0] + counts[1]];
     },
 
     // Tool status check.
@@ -1035,7 +1028,7 @@ export async function invoke(command: string, args?: any): Promise<any> {
         });
         return res.data;
       } catch (error: any) {
-        throw new Error(error.response?.data?.detail || '保存Cookie失败');
+        throw new Error(getAxiosErrorMessage(error, '保存Cookie失败'));
       }
     },
 
@@ -1064,7 +1057,10 @@ export async function invoke(command: string, args?: any): Promise<any> {
     // Check Selenium status.
     'check_selenium_status': async () => {
       try {
-        const res = await api.get('/api/v1/system/cookies/auto/selenium-status');
+        const res = await api.get('/api/v1/system/cookies/auto/selenium-status', {
+          // A remount can be waiting for an in-flight launch to finish.
+          timeout: CONTROLLED_BROWSER_START_TIMEOUT_MS,
+        });
         return res.data;
       } catch (error: any) {
         throw new Error(error.response?.data?.detail || 'Failed to check Selenium status');
@@ -1084,7 +1080,7 @@ export async function invoke(command: string, args?: any): Promise<any> {
 
         // Convert backend business failures into thrown errors.
         if (res.data?.status === 'error') {
-          throw new Error(res.data.error || 'Failed to start browser');
+          throw cookieError(res.data, 'Failed to start browser');
         }
 
         return res.data;
@@ -1104,7 +1100,7 @@ export async function invoke(command: string, args?: any): Promise<any> {
 
         // Convert backend business failures into thrown errors.
         if (res.data?.status === 'error') {
-          throw new Error(res.data.error || '提取Cookie失败');
+          throw cookieError(res.data, '提取Cookie失败');
         }
 
         return res.data;
@@ -1124,7 +1120,7 @@ export async function invoke(command: string, args?: any): Promise<any> {
 
         // Convert backend business failures into thrown errors.
         if (res.data?.status === 'error') {
-          throw new Error(res.data.error || 'Failed to close browser');
+          throw cookieError(res.data, 'Failed to close browser');
         }
 
         return res.data;
@@ -1150,24 +1146,19 @@ export async function invoke(command: string, args?: any): Promise<any> {
           browser: args.browser || 'chrome'
         };
 
-        console.log('[DEBUG] extract_cookies_from_browser request:', requestBody);
-
         const res = await api.post('/api/v1/system/cookies/from-browser', requestBody, {
           headers: {
             'Content-Type': 'application/json'
           }
         });
 
-        console.log('[DEBUG] extract_cookies_from_browser response:', res.data);
-
         // Convert backend business failures into thrown errors.
         if (res.data?.status === 'error') {
-          throw new Error(res.data.error || '从浏览器提取Cookie失败');
+          throw cookieError(res.data, '从浏览器提取Cookie失败');
         }
 
         return res.data;
       } catch (error: any) {
-        console.error('[DEBUG] extract_cookies_from_browser error:', error);
         // Re-throw errors that we created locally above.
         if (error.message && !error.response) {
           throw error;
@@ -1465,7 +1456,9 @@ export async function invoke(command: string, args?: any): Promise<any> {
     // 删除下载任务
     'channels_delete_download_task': async () => {
       try {
-        const res = await api.delete(`/api/channels/download/tasks/${args?.task_id}`);
+        const res = await api.delete(`/api/channels/download/tasks/${args?.task_id}`, {
+          params: { delete_file: args?.delete_file === true },
+        });
         return res.data;
       } catch (error: any) {
         throw new Error(error.response?.data?.detail || '删除任务失败');
@@ -1701,7 +1694,7 @@ export async function invoke(command: string, args?: any): Promise<any> {
   } catch (error) {
     console.error(`Error executing command ${command}:`, error);
     // Choose the most appropriate fallback by command type.
-    if (command.includes('get_') && command.includes('tasks')) {
+    if (command === 'get_subtitle_tasks' || command === 'get_burn_subtitle_tasks') {
       return [];
     }
     // For other commands, rethrow instead of silently returning null.

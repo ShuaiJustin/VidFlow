@@ -10,6 +10,15 @@ from src.api import downloads as downloads_api
 from src.models.download import DownloadTask
 
 
+@pytest.mark.parametrize("quality,format_id", [("audio", "mp4"), ("audio", None), ("best", "mp3")])
+def test_audio_requests_produce_audio_only(quality, format_id):
+    request = downloads_api.DownloadRequest(url="https://example.test/video", quality=quality, format_id=format_id)
+    assert (request.quality, request.format_id) == ("audio", "mp3")
+    task = DownloadTask(task_id="audio", url=request.url, quality=request.quality)
+    downloads_api._apply_download_result(task, {"filename": "clip.mp3", "actual_quality": "1080p"})
+    assert task.quality == "audio"
+
+
 def test_apply_download_result_uses_actual_quality():
     task = DownloadTask(
         task_id='quality-result',

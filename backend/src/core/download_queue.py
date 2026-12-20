@@ -3,7 +3,8 @@
 """
 import asyncio
 import logging
-from typing import Dict, Set
+import threading
+from typing import Callable, Dict, Set
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -40,6 +41,9 @@ class DownloadQueue:
         self.paused_tasks: Set[str] = set()  # 暂停的任务
         self.paused_task_info: Dict[str, dict] = {}  # 暂停任务的信息（用于恢复）
         self.running_tasks: Dict[str, asyncio.Task] = {}
+        # 每次运行的停止信号：下载在线程池中执行，取消 asyncio.Task 并不能停止 yt-dlp 线程，
+        # 进度钩子通过该事件感知暂停/取消。每次启动都会新建，旧线程持有的事件保持已触发状态。
+        self.stop_events: Dict[str, threading.Event] = {}
         self._lock = asyncio.Lock()
         logger.info(f"Download queue initialized with max_concurrent={max_concurrent}")
 
@@ -61,6 +65,7 @@ class DownloadQueue:
             # 从暂停列表中移除（如果存在）
             self.paused_tasks.discard(task_id)
             self.paused_task_info.pop(task_id, None)
+            self._signal_stop(task_id)
 
             # 1. 如果任务正在运行，强制取消 asyncio.Task
             if task_id in self.running_tasks:
@@ -106,6 +111,7 @@ class DownloadQueue:
             # 保存任务信息用于恢复
             if task_info:
                 self.paused_task_info[task_id] = task_info
+            self._signal_stop(task_id)
 
             # 如果任务正在运行，取消它
             if task_id in self.running_tasks:
@@ -254,9 +260,9 @@ class DownloadQueue:
             except asyncio.QueueEmpty:
                 return None
 
-            # 检查任务是否已取消
-            if task_id in self.cancelled_tasks:
-                logger.info(f"Task {task_id} was cancelled, skipping")
+            # 检查任务是否已取消或在排队时被暂停
+            if task_id in self.cancelled_tasks or task_id in self.paused_tasks:
+                logger.info(f"Task {task_id} was cancelled or paused, skipping")
                 if task_id in self.task_info:
                     del self.task_info[task_id]
                 # 递归获取下一个任务
@@ -264,6 +270,7 @@ class DownloadQueue:
 
             # 将任务标记为活跃
             self.active_tasks.add(task_id)
+            self.stop_events[task_id] = threading.Event()
 
             logger.info(f"Task {task_id} started. Active: {len(self.active_tasks)}/{self.max_concurrent}")
             return task_id
@@ -284,8 +291,8 @@ class DownloadQueue:
         except asyncio.QueueEmpty:
             return None
 
-        # 检查任务是否已取消
-        if task_id in self.cancelled_tasks:
+        # 检查任务是否已取消或在排队时被暂停
+        if task_id in self.cancelled_tasks or task_id in self.paused_tasks:
             if task_id in self.task_info:
                 del self.task_info[task_id]
             # 递归获取下一个任务
@@ -293,6 +300,7 @@ class DownloadQueue:
 
         # 将任务标记为活跃
         self.active_tasks.add(task_id)
+        self.stop_events[task_id] = threading.Event()
 
         logger.info(f"Task {task_id} started. Active: {len(self.active_tasks)}/{self.max_concurrent}")
         return task_id
@@ -317,6 +325,7 @@ class DownloadQueue:
             # 从运行中任务中移除
             if task_id in self.running_tasks:
                 del self.running_tasks[task_id]
+            self.stop_events.pop(task_id, None)
 
             # 从取消列表中移除（如果存在）
             self.cancelled_tasks.discard(task_id)
@@ -337,6 +346,26 @@ class DownloadQueue:
         """
         async with self._lock:
             return task_id in self.cancelled_tasks
+
+    def _signal_stop(self, task_id: str) -> None:
+        """通知正在线程中运行的下载停止（需在持有锁时调用）"""
+        event = self.stop_events.get(task_id)
+        if event is not None:
+            event.set()
+
+    def stop_checker(self, task_id: str) -> Callable[[], bool]:
+        """
+        返回绑定到本次运行的停止检查函数（用于 yt-dlp 的 progress_hook）
+
+        暂停或取消后，即使任务随后被 complete_task 清理或被恢复重新运行，
+        旧线程持有的事件仍保持触发状态，从而确保旧下载线程退出。
+        """
+        event = self.stop_events.get(task_id)
+
+        def should_stop() -> bool:
+            return (event is not None and event.is_set()) or task_id in self.cancelled_tasks
+
+        return should_stop
 
     def is_task_cancelled_sync(self, task_id: str) -> bool:
         """

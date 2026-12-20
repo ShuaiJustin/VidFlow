@@ -86,6 +86,8 @@ export function DownloadTaskCard({
             <Button
               variant="ghost"
               size="icon"
+              title="删除任务"
+              aria-label="删除任务"
               onClick={() => onDelete(task.task_id)}
             >
               <Trash2 className="size-4 text-muted-foreground hover:text-destructive" />
@@ -94,7 +96,7 @@ export function DownloadTaskCard({
 
           {(task.status === 'downloading' || task.status === 'pending') && (
             <div className="flex justify-end gap-2">
-               {task.status === 'downloading' && (
+               {task.can_pause !== false && task.status === 'downloading' && (
                  <Button
                    variant="outline"
                    size="sm"
@@ -118,15 +120,17 @@ export function DownloadTaskCard({
 
           {task.status === 'paused' && (
             <div className="flex justify-end gap-2">
-               <Button
-                 variant="outline"
-                 size="sm"
-                 className="h-7 text-xs"
-                 onClick={() => onResume(task.task_id)}
-               >
-                 <Play className="size-3 mr-1" />
-                 继续下载
-               </Button>
+               {task.can_pause !== false && (
+                 <Button
+                   variant="outline"
+                   size="sm"
+                   className="h-7 text-xs"
+                   onClick={() => onResume(task.task_id)}
+                 >
+                   <Play className="size-3 mr-1" />
+                   继续下载
+                 </Button>
+               )}
                <Button
                  variant="outline"
                  size="sm"
@@ -183,9 +187,9 @@ export function DownloadTaskCard({
             </Button>
           )}
 
-          {task.status === 'failed' && (
+          {(task.status === 'failed' || task.status === 'cancelled') && (
             <div className="space-y-2">
-              {(task.error_message || task.error) && (
+              {task.status === 'failed' && (task.error_message || task.error) && (
                 <div className="p-2 bg-red-50 dark:bg-red-950/20 border border-red-200 dark:border-red-800 rounded text-xs text-red-700 dark:text-red-400">
                   {task.error_message || task.error}
                 </div>

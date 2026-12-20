@@ -1,15 +1,45 @@
 """
 Pytest 配置和 Fixtures
 """
+import logging
+import os
+from pathlib import Path
+import tempfile
 import pytest
+import pytest_asyncio
 import asyncio
 from typing import AsyncGenerator
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 from httpx import AsyncClient, ASGITransport
 
-from src.models.database import Base
+# 配置单例和引擎在导入 app 时创建，必须在导入之前隔离。
+_test_data = tempfile.TemporaryDirectory(prefix="vidflow-pytest-")
+os.environ["VIDFLOW_TEST_DATA_DIR"] = _test_data.name
+os.environ["HOME"] = os.environ["USERPROFILE"] = _test_data.name
+(Path(_test_data.name) / "Downloads").mkdir()
+
+from src.models.database import Base, engine, init_database
 from src.main import app
+
+
+@pytest_asyncio.fixture(scope="session", autouse=True)
+async def initialize_test_database():
+    try:
+        await init_database()
+        yield
+    finally:
+        await engine.dispose()
+
+
+def pytest_unconfigure(config):
+    # 收集阶段也可能提前退出，先关闭应用日志再移除临时目录。
+    root = logging.getLogger()
+    for handler in root.handlers[:]:
+        if isinstance(handler, logging.FileHandler) and Path(handler.baseFilename).is_relative_to(_test_data.name):
+            root.removeHandler(handler)
+            handler.close()
+    _test_data.cleanup()
 
 
 @pytest.fixture(scope="session")

@@ -154,7 +154,7 @@ class TestURLPatternDetection:
     def test_known_valid_urls(self):
         """测试已知的有效视频号 URL"""
         valid_urls = [
-            "https://finder.video.qq.com/251/20304/stodownload?encfilekey=abc123",
+            "https://finder.video.qq.com/251/20302/stodownload?encfilekey=abc123",
             "https://channels.weixin.qq.com/video/abc123",
             "https://findermp.video.qq.com/video/123456",
             "https://szextshort.weixin.qq.com/finder/video/abc",
@@ -168,6 +168,8 @@ class TestURLPatternDetection:
     def test_known_invalid_urls(self):
         """测试已知的无效 URL"""
         invalid_urls = [
+            "https://finder.video.qq.com/251/20304/stodownload?encfilekey=abc123",
+            "https://finder.video.qq.com/251/20350/stodownload?encfilekey=abc123",
             "https://www.youtube.com/watch?v=abc123",
             "https://www.bilibili.com/video/BV123",
             "https://www.douyin.com/video/123",

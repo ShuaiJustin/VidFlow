@@ -5,6 +5,7 @@
 import json
 import hashlib
 import logging
+import re
 import os
 import sys
 from pathlib import Path
@@ -161,6 +162,12 @@ class VideoInfoCache:
             logger.error(f"Error checking cache validity: {e}")
             return False
 
+    def _cache_files(self):
+        """统计和清理只处理本管理器生成的缓存文件名。"""
+        for path in self.cache_dir.glob("*.json"):
+            if re.fullmatch(r"[0-9a-f]{32}", path.stem) and not path.is_symlink() and path.is_file():
+                yield path
+
     def clear(self, url: Optional[str] = None):
         """
         清除缓存
@@ -181,14 +188,14 @@ class VideoInfoCache:
         else:
             # 清除所有缓存
             self._memory_cache.clear()
-            for cache_file in self.cache_dir.glob('*.json'):
-                cache_file.unlink()
+            for cache_file in self._cache_files():
+                cache_file.unlink(missing_ok=True)
             logger.info("Cleared all video info cache")
 
     def cleanup_expired(self):
         """清理过期的缓存文件"""
         count = 0
-        for cache_file in self.cache_dir.glob('*.json'):
+        for cache_file in self._cache_files():
             try:
                 with open(cache_file, 'r', encoding='utf-8') as f:
                     cache_data = json.load(f)
@@ -208,12 +215,17 @@ class VideoInfoCache:
         Returns:
             缓存统计信息
         """
-        cache_files = list(self.cache_dir.glob('*.json'))
-        total_size = sum(f.stat().st_size for f in cache_files)
+        sizes = []
+        for cache_file in self._cache_files():
+            try:
+                sizes.append(cache_file.stat().st_size)
+            except FileNotFoundError:
+                continue
+        total_size = sum(sizes)
 
         return {
             'cache_dir': str(self.cache_dir),
-            'file_count': len(cache_files),
+            'file_count': len(sizes),
             'total_size_bytes': total_size,
             'total_size_mb': round(total_size / (1024 * 1024), 2),
             'memory_cache_count': len(self._memory_cache),

@@ -7,6 +7,7 @@ from typing import Any, Dict, Optional
 import logging
 
 from src.core.config_manager import get_config_manager
+from src.api.downloads import apply_queue_limit
 
 logger = logging.getLogger(__name__)
 
@@ -71,11 +72,14 @@ async def set_config_value(request: ConfigValueRequest):
     try:
         config_manager = get_config_manager()
         config_manager.set(request.key, request.value)
+        await apply_queue_limit(config_manager.get("download.max_concurrent"))
 
         return {
             "status": "success",
             "message": f"Config '{request.key}' updated successfully"
         }
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as e:
         logger.error(f"Failed to set config value: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -87,12 +91,15 @@ async def update_config(request: ConfigUpdateRequest):
     try:
         config_manager = get_config_manager()
         config_manager.update(request.updates)
+        await apply_queue_limit(config_manager.get("download.max_concurrent"))
 
         return {
             "status": "success",
             "message": "Configuration updated successfully",
             "config": config_manager.get_all()
         }
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as e:
         logger.error(f"Failed to update config: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -104,6 +111,7 @@ async def reset_config():
     try:
         config_manager = get_config_manager()
         config_manager.reset()
+        await apply_queue_limit(config_manager.get("download.max_concurrent"))
 
         return {
             "status": "success",

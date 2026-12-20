@@ -8,8 +8,50 @@ from pathlib import Path
 import logging
 import re
 import os
+from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
+
+PLATFORM_HOSTS = {
+    'youtube.com': 'youtube',
+    'youtu.be': 'youtube',
+    'bilibili.com': 'bilibili',
+    'b23.tv': 'bilibili',
+    'douyin.com': 'douyin',
+    'tiktok.com': 'tiktok',
+    'xiaohongshu.com': 'xiaohongshu',
+    'xhslink.com': 'xiaohongshu',
+    'xinpianchang.com': 'xinpianchang',
+    'weixin.qq.com': 'weixin',
+    'finder.video.qq.com': 'weixin',
+    'finder.video.wechat.com': 'weixin',
+    'v.qq.com': 'tencent',
+    'youku.com': 'youku',
+    'iqiyi.com': 'iqiyi',
+    'vimeo.com': 'vimeo',
+    'twitter.com': 'twitter',
+    'x.com': 'twitter',
+    'instagram.com': 'instagram',
+    'facebook.com': 'facebook',
+}
+
+
+def detect_platform(url: str) -> str:
+    """只按真实主机名判定平台，忽略分享链接中嵌套的其他站点地址。"""
+    try:
+        parsed = urlsplit(url)
+        host = (parsed.hostname or '').rstrip('.')
+    except ValueError:
+        return 'generic'
+    if parsed.scheme not in ('http', 'https'):
+        return 'generic'
+    if (host == 'qq.com' or host.endswith('.qq.com')) and parsed.path.lower().split('/')[:2] == ['', 'channels']:
+        return 'weixin'
+    while host:
+        if host in PLATFORM_HOSTS:
+            return PLATFORM_HOSTS[host]
+        host = host.partition('.')[2]
+    return 'generic'
 
 
 def _validate_safe_path(base_dir: Path, target_path: Path) -> Path:
@@ -116,6 +158,119 @@ class BaseDownloader(ABC):
         """
         return False
 
+    async def _download_direct(
+        self, url: str, title: str, output_path: Optional[str], format_id: Optional[str],
+        headers: dict, progress_callback: Optional[Callable], task_id: Optional[str],
+        proxy: Optional[str] = None,
+    ) -> Path:
+        """只在媒体完整写入并完成格式转换后，才把文件移入下载目录。"""
+        import asyncio
+        import subprocess
+        import tempfile
+        import time
+        from datetime import datetime
+
+        import httpx
+
+        output_dir = Path(output_path or self.output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        fmt = (format_id or 'mp4').strip().lower()
+        if fmt not in ('mp3', 'm4a', 'mp4', 'mkv', 'webm'):
+            fmt = 'mp4'
+        stamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+        destination = output_dir / f"{self._sanitize_filename(title)}_{stamp}.{fmt}"
+
+        with tempfile.TemporaryDirectory(dir=output_dir, prefix='.vidflow-') as staging:
+            source = Path(staging) / 'source.mp4'
+            async with httpx.AsyncClient(headers=headers, follow_redirects=True, timeout=300, proxy=proxy) as client:
+                async with client.stream('GET', url) as response:
+                    response.raise_for_status()
+                    kind = response.headers.get('content-type', '').lower().split(';')[0].strip()
+                    if kind.startswith('text/') or kind in ('application/json', 'application/xml'):
+                        raise ValueError("返回的内容不是视频文件")
+                    total = int(response.headers.get('content-length', 0))
+                    downloaded = 0
+                    start = last_update = time.monotonic()
+                    with source.open('wb') as stream:
+                        async for chunk in response.aiter_bytes(chunk_size=65536):
+                            stream.write(chunk)
+                            downloaded += len(chunk)
+                            now = time.monotonic()
+                            if progress_callback and (now - last_update >= 0.5 or downloaded == total):
+                                speed = downloaded / max(now - start, 0.001)
+                                await progress_callback({
+                                    'task_id': task_id, 'status': 'downloading',
+                                    'progress': min(99.9, round(downloaded * 100 / total, 2)) if total else 0,
+                                    'downloaded': downloaded, 'total': total, 'speed': speed,
+                                    'eta': int(max(0, total - downloaded) / speed) if speed else 0,
+                                })
+                                last_update = now
+                    if not downloaded:
+                        raise ValueError("返回的视频文件为空")
+
+            if fmt != 'mp4':
+                from src.core.tool_manager import get_tool_manager
+
+                ffmpeg = get_tool_manager().get_ffmpeg_path()
+                if not ffmpeg:
+                    raise RuntimeError("请先在工具管理中安装 FFmpeg 以转换视频格式")
+                converted = Path(staging) / f'converted.{fmt}'
+                options = {
+                    'mp3': ['-vn', '-c:a', 'libmp3lame', '-q:a', '0'],
+                    'm4a': ['-vn', '-c:a', 'aac', '-b:a', '192k'],
+                    'mkv': ['-c', 'copy'],
+                    'webm': ['-c:v', 'libvpx-vp9', '-c:a', 'libopus'],
+                }
+                process = await asyncio.create_subprocess_exec(
+                    str(ffmpeg), '-nostdin', '-v', 'error', '-i', str(source), *options[fmt], str(converted),
+                    stderr=asyncio.subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
+                )
+                try:
+                    _, error = await process.communicate()
+                except asyncio.CancelledError:
+                    if process.returncode is None:
+                        process.kill()
+                    await process.wait()
+                    raise
+                if process.returncode or not converted.is_file() or not converted.stat().st_size:
+                    raise RuntimeError(f"视频转换失败: {error.decode(errors='replace')[-300:]}")
+                source = converted
+            if destination.exists():
+                raise FileExistsError(destination)
+            source.rename(destination)
+        return destination
+
+    @staticmethod
+    def _configure_output(opts: dict, output_format: Optional[str]) -> None:
+        """合并容器只对分离流生效，单文件也必须按用户选择完成后处理。"""
+        if output_format in ('mp3', 'm4a', 'mkv', 'webm'):
+            # 格式之间隔离中间文件，避免转码移除先前下载的同名 MP4。
+            opts['outtmpl'] = opts['outtmpl'].replace('.%(ext)s', f'_{output_format}.%(ext)s')
+        if output_format in ('mp3', 'm4a'):
+            opts.pop('merge_output_format', None)
+            opts['postprocessors'] = [{
+                'key': 'FFmpegExtractAudio', 'preferredcodec': output_format,
+                'preferredquality': '192' if output_format == 'm4a' else '0',
+            }]
+        elif output_format in ('mp4', 'mkv', 'webm'):
+            # H.264/AAC 等不能直接封装为 WebM，先合并到 MKV 再转换。
+            opts['merge_output_format'] = 'mkv' if output_format == 'webm' else output_format
+            opts['postprocessors'] = [{
+                'key': 'FFmpegVideoConvertor' if output_format == 'webm' else 'FFmpegVideoRemuxer',
+                'preferedformat': output_format,
+            }]
+
+    @staticmethod
+    def _downloaded_file(ydl, info: dict) -> dict:
+        """优先使用后处理器记录的最终路径，避免返回已删除的源文件。"""
+        items = info.get('requested_downloads') or []
+        filename = next((item['filepath'] for item in items if item.get('filepath')), None)
+        path = Path(filename or info.get('filepath') or ydl.prepare_filename(info))
+        return {
+            'filename': str(path),
+            'filesize': path.stat().st_size if path.is_file() else info.get('filesize') or 0,
+        }
+
     def _get_format_selector(self, quality: str, format_id: Optional[str] = None) -> str:
         """获取格式选择器字符串
 
@@ -123,7 +278,7 @@ class BaseDownloader(ABC):
         """
         if format_id:
             fid = str(format_id).strip().lower()
-            if fid not in ('mp4', 'mkv', 'webm', 'mp3'):
+            if fid not in ('mp4', 'mkv', 'webm', 'mp3', 'm4a'):
                 return format_id
 
         q = (quality or 'best').strip().lower()

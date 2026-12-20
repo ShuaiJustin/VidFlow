@@ -1,9 +1,9 @@
 import { useState, useEffect } from 'react';
 import { TauriProvider, invoke } from './components/TauriIntegration';
-import { SettingsProvider } from './contexts/SettingsContext';
+import { SettingsProvider, useSettings } from './contexts/SettingsContext';
 import { BackendProvider, useBackend } from './contexts/BackendContext';
 import { InstallProgressProvider } from './contexts/InstallProgressContext';
-import { TaskProgressProvider } from './contexts/TaskProgressContext';
+import { TaskProgressProvider, useTaskProgress } from './contexts/TaskProgressContext';
 import { ContextMenuProvider } from './components/ContextMenu';
 import packageJson from '../package.json';
 import { DownloadManager } from './components/DownloadManager';
@@ -52,14 +52,34 @@ interface ProxyStatus {
   error?: string;
 }
 
+function DownloadStats() {
+  const { settings } = useSettings();
+  const { downloads } = useTaskProgress();
+  const queued = downloads.filter(task => task.status === 'pending' || task.status === 'downloading').length;
+  const completed = downloads.filter(task => task.status === 'completed').length;
+  return (
+    <div className="text-xs text-muted-foreground space-y-1">
+      <div className="flex justify-between">
+        <span>{settings.language === 'en' ? 'In queue' : '队列任务'}</span>
+        <span className="font-medium">{queued}</span>
+      </div>
+      <div className="flex justify-between">
+        <span>{settings.language === 'en' ? 'Completed' : '已完成'}</span>
+        <span className="font-medium text-green-600">{completed}</span>
+      </div>
+    </div>
+  );
+}
+
 function AppContent() {
+  const { settings } = useSettings();
+  const english = settings.language === 'en';
   const isMacOS = window.electron?.platform === 'darwin';
   const { state: backendState, retry: retryBackend } = useBackend();
   const [isOnline] = useState(navigator.onLine);
   const [activeTab, setActiveTab] = useState('download');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [statusQueue, setStatusQueue] = useState<number>(0);
-  const [statusCompleted, setStatusCompleted] = useState<number>(0);
+
   const [proxyStatus, setProxyStatus] = useState<ProxyStatus | null>(null);
   const [checkingProxy, setCheckingProxy] = useState(false);
   const [appVersion, setAppVersion] = useState<string>(packageJson.version);
@@ -79,13 +99,13 @@ function AppContent() {
 
   // 导航项
   const navigationItems = [
-    { id: 'download', label: '下载中心', icon: Download, description: '新建和管理下载任务' },
-    { id: 'tasks', label: '任务管理', icon: List, description: '查看历史和批量操作' },
-    { id: 'channels', label: '视频号', icon: Video, description: '微信视频号下载' },
-    { id: 'subtitle', label: '字幕处理', icon: FileText, description: 'AI 字幕生成和翻译' },
-    { id: 'burn', label: '烧录字幕', icon: Film, description: '将字幕嵌入到视频中' },
-    { id: 'logs', label: '日志中心', icon: ScrollText, description: '查看系统运行日志' },
-    { id: 'settings', label: '系统设置', icon: Settings, description: '偏好设置和配置' }
+    { id: 'download', label: english ? 'Downloads' : '下载中心', icon: Download, description: english ? 'Start and manage downloads' : '新建和管理下载任务' },
+    { id: 'tasks', label: english ? 'Tasks' : '任务管理', icon: List, description: english ? 'History and bulk actions' : '查看历史和批量操作' },
+    { id: 'channels', label: english ? 'Channels' : '视频号', icon: Video, description: english ? 'WeChat Channels downloads' : '微信视频号下载' },
+    { id: 'subtitle', label: english ? 'Subtitles' : '字幕处理', icon: FileText, description: english ? 'Generate and translate subtitles' : 'AI 字幕生成和翻译' },
+    { id: 'burn', label: english ? 'Burn subtitles' : '烧录字幕', icon: Film, description: english ? 'Embed subtitles in videos' : '将字幕嵌入到视频中' },
+    { id: 'logs', label: english ? 'Logs' : '日志中心', icon: ScrollText, description: english ? 'View application logs' : '查看系统运行日志' },
+    { id: 'settings', label: english ? 'Settings' : '系统设置', icon: Settings, description: english ? 'Preferences and configuration' : '偏好设置和配置' }
   ].filter((item) => !isMacOS || item.id !== 'channels');
 
   // 检测代理
@@ -172,28 +192,8 @@ function AppContent() {
     }
   }, []);
 
-  // 获取队列状态
-  useEffect(() => {
-    const fetchStats = async () => {
-      try {
-        const [q, tasks] = await Promise.all([
-          invoke('get_queue_status'),
-          invoke('get_download_tasks')
-        ]);
-        setStatusQueue(Array.isArray(q) ? (q[0] as number) : 0);
-        setStatusCompleted(Array.isArray(tasks) ? tasks.filter((t: any) => t.status === 'completed').length : 0);
-      } catch (e) {
-        console.error('获取状态失败', e);
-      }
-    };
-
-    fetchStats();
-    const interval = setInterval(fetchStats, 3000);
-    return () => clearInterval(interval);
-  }, []);
 
   return (
-    <SettingsProvider>
       <TauriProvider>
         <InstallProgressProvider>
           <TaskProgressProvider>
@@ -428,18 +428,7 @@ function AppContent() {
 
               {/* Sidebar Footer */}
               <div className="p-4 border-t border-border">
-                {!sidebarCollapsed && (
-                  <div className="text-xs text-muted-foreground space-y-1">
-                    <div className="flex justify-between">
-                      <span>队列任务</span>
-                      <span className="font-medium">{statusQueue}</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span>已完成</span>
-                      <span className="font-medium text-green-600">{statusCompleted}</span>
-                    </div>
-                  </div>
-                )}
+                {!sidebarCollapsed && <DownloadStats />}
               </div>
             </div>
 
@@ -454,6 +443,7 @@ function AppContent() {
               {activeTab === 'settings' && (
                 <SettingsPanel
                   appVersion={appVersion}
+                  onShowAbout={() => setShowAboutDialog(true)}
                   targetCookiePlatform={targetCookiePlatform}
                   targetCookieUrl={targetCookieUrl}
                   onCookiePlatformHandled={() => {
@@ -467,7 +457,7 @@ function AppContent() {
         </div>
 
         {/* Toast Notifications */}
-        <Toaster />
+        <Toaster theme={settings.theme === 'auto' ? 'system' : settings.theme === 'dark' ? 'dark' : 'light'} />
 
         {/* Update Notification */}
         <CustomUpdateNotification />
@@ -482,7 +472,6 @@ function AppContent() {
           </TaskProgressProvider>
         </InstallProgressProvider>
       </TauriProvider>
-    </SettingsProvider>
   );
 }
 
@@ -490,7 +479,9 @@ function App() {
   return (
     <BackendProvider>
       <ContextMenuProvider>
-        <AppContent />
+        <SettingsProvider>
+          <AppContent />
+        </SettingsProvider>
       </ContextMenuProvider>
     </BackendProvider>
   );
