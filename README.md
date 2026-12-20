@@ -1,227 +1,116 @@
-# VidFlow Desktop 1.0.0
+# VidFlow Desktop
 
-> 视频下载器桌面版，采用 **Electron + Python FastAPI** 架构
+[![最新正式版](https://img.shields.io/github/v/release/ShuaiJustin/VidFlow?label=Release)](https://github.com/ShuaiJustin/VidFlow/releases/latest)
+[![CI](https://github.com/ShuaiJustin/VidFlow/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ShuaiJustin/VidFlow/actions/workflows/ci.yml)
+[![MIT License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-[![Version](https://img.shields.io/badge/version-1.0.0-blue.svg)](https://github.com/vidflow/desktop)
-[![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+VidFlow 是一款视频下载与字幕处理桌面应用。你可以在下载中心管理多个平台的任务，也可以为本地视频生成、翻译和烧录字幕。
 
-## ✨ 特性
+## 下载安装
 
-- 🎥 **多平台支持**：YouTube、Bilibili、抖音、小红书、TikTok 等主流平台
-- 🍪 **自动 Cookie 获取**：内置 Selenium，一键登录并提取 Cookie
-- 🤖 **AI 字幕生成**：基于 `faster-whisper`，按需安装
-- 🌍 **字幕翻译**：支持多语言字幕翻译
-- 🧰 **统一工具管理**：FFmpeg、yt-dlp、AI 工具集中管理
-- ⚡ **体积优化**：Windows 优化安装包实测约 `151.71 MB`，首次使用再按需下载工具
-- 🖥️ **跨平台**：支持 Windows、macOS、Linux
+[获取最新正式版](https://github.com/ShuaiJustin/VidFlow/releases/latest) · [查看所有版本](https://github.com/ShuaiJustin/VidFlow/releases)
 
-## 🆕 1.0.0 重点更新
+### v1.0.8 安装包
 
-### 🍪 自动 Cookie 获取
-- ✅ 一键启动浏览器，登录后自动提取 Cookie
-- ✅ 密码只在真实浏览器中输入，不经过应用
-- ✅ 支持小红书、抖音、TikTok、B 站、YouTube、Twitter、Instagram
-- ✅ UI 全程图形化配置，无需手动改文件
+| 系统 | 下载 | 安装方式 |
+| --- | --- | --- |
+| Windows x64 | [下载 EXE](https://github.com/ShuaiJustin/VidFlow/releases/download/v1.0.8/VidFlow-Setup-1.0.8-x64.exe) | 运行安装程序，按提示完成安装 |
+| macOS · Apple Silicon | [下载 ARM64 DMG](https://github.com/ShuaiJustin/VidFlow/releases/download/v1.0.8/VidFlow-1.0.8-macOS-arm64.dmg) | 打开 DMG，将 VidFlow 拖入“应用程序” |
+| macOS · Intel | [下载 x64 DMG](https://github.com/ShuaiJustin/VidFlow/releases/download/v1.0.8/VidFlow-1.0.8-macOS-x64.dmg) | 打开 DMG，将 VidFlow 拖入“应用程序” |
 
-详见 [自动 Cookie 获取指南](Docs/AUTO_COOKIE_GUIDE.md)
+在 Mac 的苹果菜单中打开“关于本机”。看到 Apple M 系列芯片时选 ARM64，看到 Intel 处理器时选 x64。当前 Mac 版本尚未经过 Apple 公证，首次打开时系统可能显示安全提示。
 
-### 📦 工具按需安装
-- ✅ FFmpeg、yt-dlp、Playwright、AI 工具按需下载
-- ✅ 减少基础安装包体积，降低首包下载成本
-- ✅ 支持在“系统设置 -> 工具管理”中统一安装和维护
+### 已安装旧版？
 
-详见 [AI 工具指南](Docs/AI_TOOLS_GUIDE.md)
+1. 打开 **系统设置 → 高级设置 → 检查新版本**。如果旧版没有此入口，可直接下载上方安装包。
+2. 查看更新说明和安装包大小，点击 **下载更新**。客户端会验证更新描述文件的 Ed25519 签名和安装包的 SHA-512 摘要。
+3. 保存手头的工作。Windows 上点击 **立即重启**，应用会退出，安装完成后自动启动。Mac 上点击 **打开安装包**，手动替换“应用程序”中的旧版。
 
-## 🏗️ 技术栈
+开启 **自动更新** 并点击 **保存设置** 后，下次启动约 5 秒时会检查一次，此后每 4 小时检查一次。发现新版时，应用会先提示你确认下载。
 
-### 前端
-- **Electron** 28
-- **React** 18
-- **TypeScript**
-- **Vite**
+## v1.0.8 更新内容
 
-### 后端
-- **Python** 3.8-3.11（推荐 3.11）
-- **FastAPI**
-- **yt-dlp**
-- **Selenium**
-- **faster-whisper**（可选）
-- **SQLite**
+- 修复启动时可能遗漏更新提示、重新检查后安装按钮消失的问题。
+- 改进系统设置保存、恢复默认值和工具安装进度显示。
+- 改进受控浏览器登录、Cookie 获取和平台匹配。
+- 修复多平台下载、任务队列、进度同步和删除任务时的问题。
 
-## 🚀 快速开始
+[查看本版发布说明](Docs/releases/v1.0.8.md)
 
-### 方式 1：使用脚本（推荐）
+## 第一次使用
 
-```bash
-# Windows
-scripts\dev\setup.bat              # 安装 Node / Python 依赖并创建 venv
-scripts\dev\start.bat              # 启动开发环境
+### 下载视频
 
-# 打包
-scripts\build\build-optimized.bat  # 推荐：精简构建，产物更小
-scripts\build\build-release.bat    # 交互式发布构建菜单
+在 **下载中心 → 新建下载任务** 中粘贴视频链接，选择清晰度和格式后开始下载。可在 **系统设置 → 下载设置** 中调整保存目录、默认画质和并发任务数。
+
+支持 YouTube、哔哩哔哩、抖音、小红书、TikTok 等平台。实际可用的画质和格式取决于视频源及账号权限。请仅下载你有权保存的内容。
+
+### 登录需要账号的平台
+
+打开 **系统设置 → Cookie 管理**，选择目标平台和浏览器。可以先尝试读取浏览器中的 Cookie，也可以直接选择 **受控浏览器登录**。在打开的浏览器中完成登录，回到 VidFlow 点击 **完成登录**。
+
+Cookie 可能包含登录凭据。提交问题反馈时，请勿附上 Cookie 文件、登录二维码或包含账号信息的截图。
+
+### 字幕和工具
+
+- 在 **系统设置 → 工具管理** 中检查或安装 yt-dlp、FFmpeg 等工具。下载或合并失败时，先检查相应工具的状态。
+- 使用 AI 生成字幕时，按提示安装 faster-whisper 和所需模型。字幕生成后可继续翻译或烧录到视频中。
+
+## 从源码运行
+
+普通用户可直接使用安装包。下面的命令供开发者在仓库根目录运行，建议使用与发布流程一致的 Node.js 22 和 Python 3.11。
+
+### Windows
+
+```bat
+scripts\dev\setup.bat
+scripts\dev\start.bat
 ```
 
-### 方式 2：手动安装
-
-#### 环境要求
-
-- Node.js >= 18
-- Python 3.8-3.11（推荐 3.11）
-- ⚠️ 不支持 Python 3.12+ 的 AI 字幕能力
-
-#### 安装步骤
+### macOS
 
 ```bash
-# 1. 安装 Node 依赖
-npm install
-cd frontend && npm install && cd ..
+npm run setup:mac
+npm run dev:mac
+```
 
-# 2. 创建 Python 虚拟环境
-cd backend
-python -m venv venv
-venv\Scripts\activate
-pip install -r requirements.txt
-cd ..
+### 手动配置开发环境
 
-# 3. 启动开发
+```bash
+npm ci
+npm ci --prefix frontend
+python -m venv backend/venv
+```
+
+Windows PowerShell 执行 `.\backend\venv\Scripts\Activate.ps1`，macOS 执行 `source backend/venv/bin/activate`。激活虚拟环境后运行以下命令。
+
+```bash
+python -m pip install -r backend/requirements.txt
 npm run dev
 ```
 
-## 📦 打包应用
+前端使用 React、TypeScript 和 Vite，Electron 负责桌面窗口与系统集成，Python 后端使用 FastAPI 和 SQLite。开发时可从后端日志确认服务端口，访问 `http://127.0.0.1:<端口>/docs` 查看 API 文档。
 
-软件内置更新使用 GitHub Releases，支持启动检查、手动检查、下载校验和安装提示。Windows、Intel Mac 与 Apple Silicon Mac 的发布、签名配置和打包步骤见 [GitHub Releases 更新与 Mac 打包](Docs/GITHUB_RELEASE_UPDATES.md)。
+## 测试与打包
 
-### 推荐：Windows 优化构建
+| 命令 | 用途 |
+| --- | --- |
+| `npm run test:updater` | 测试桌面更新器和发布描述文件生成 |
+| `npm --prefix frontend run test:run` | 运行前端测试 |
+| `npm --prefix frontend run lint` | 检查前端代码 |
+| `npm run build:frontend` | 构建前端 |
+| `npm run build:backend` | 打包 Python 后端 |
+| `npm run build:win` | 在 Windows 构建安装包 |
+| `npm run build-script:mac` | 在 macOS 运行打包脚本 |
 
-```bash
-scripts\build\build-optimized.bat
-```
+Windows 也可运行 `scripts\build\build-optimized.bat` 进行精简构建，或运行 `scripts\build\build-release.bat` 选择单独的构建步骤。精简构建日志位于 `build-logs/optimized/`，安装包输出到 `dist-output/`。
 
-这个脚本会自动完成：
+正式版以根目录 `package.json` 的版本号为准。推送匹配的版本标签后，GitHub Actions 会构建 Windows x64、macOS ARM64 和 macOS x64 安装包，生成签名更新描述文件，再发布到 GitHub Releases。
 
-- 清理旧的构建输出和 Python 缓存
-- 构建前端生产包
-- 以精简模式打包后端
-- 用 `electron-builder` 生成 Windows 安装包
-- 将详细日志写入 `build-logs/optimized/`
+- [更新签名配置与发布流程](Docs/GITHUB_RELEASE_UPDATES.md)
+- [开发与构建脚本说明](scripts/docs/README.md)
+- [macOS 开发与构建说明](scripts/docs/README-macOS.md)
 
-优化构建当前实测产物（2026-03-21）：
+## 许可证
 
-- 安装包：`dist-output/VidFlow Setup 1.0.0.exe`，约 `151.71 MB`
-- 解包目录：`dist-output/win-unpacked`，约 `431.44 MB`
-- 后端包：`backend/dist/VidFlow-Backend`，约 `158.69 MB`
-
-说明：
-
-- 默认启用 `VIDFLOW_BUNDLE_TOOLS=0`
-- 默认启用 `VIDFLOW_BUNDLE_PLAYWRIGHT=0`
-- FFmpeg、yt-dlp、Playwright 会在首次使用相关功能时再安装
-
-### 交互式发布构建
-
-```bash
-scripts\build\build-release.bat
-```
-
-适合需要手动选择“仅构建后端 / 仅构建前端 / 仅打包 Electron”的场景。
-
-### 手动打包
-
-```bash
-# 1. 构建前端
-cd frontend && npm run build && cd ..
-
-# 2. 精简打包后端
-set VIDFLOW_BUNDLE_TOOLS=0
-set VIDFLOW_BUNDLE_PLAYWRIGHT=0
-npm run build:backend
-
-# 3. 打包 Electron
-npm run build:electron
-```
-
-详见 [打包准备清单](PACKAGE_READY.md)
-
-## 📁 项目结构
-
-```text
-VidFlow/
-├── electron/          # Electron 主进程
-├── frontend/          # React 前端
-├── backend/           # Python FastAPI 后端
-├── scripts/           # Windows / macOS 构建与开发脚本
-├── resources/         # 图标等资源
-└── package.json
-```
-
-## 🔧 常用命令
-
-```bash
-npm run dev              # 启动完整开发环境
-npm run frontend:dev     # 仅启动前端
-npm run backend:dev      # 仅启动后端
-npm run electron:dev     # 仅启动 Electron
-npm run build:backend    # 打包后端
-npm run build:frontend   # 构建前端
-npm run build:electron   # 仅打包 Electron
-```
-
-## 📚 文档
-
-### API 文档
-
-后端启动后访问：
-
-- Swagger UI: http://localhost:8000/docs
-- ReDoc: http://localhost:8000/redoc
-
-### 项目文档
-
-- [快速开始](QUICK_START.md)
-- [打包准备](PACKAGE_READY.md)
-- [AI 工具指南](Docs/AI_TOOLS_GUIDE.md)
-- [前端实施](Docs/FRONTEND_IMPLEMENTATION.md)
-- [脚本说明](scripts/docs/README.md)
-- [变更日志](Docs/CHANGELOG_AI_TOOLS.md)
-
-## 🐛 故障排除
-
-### Python 后端无法启动
-
-1. 确认 `backend/venv` 已创建并可激活
-2. 确认已安装依赖：`pip install -r backend/requirements.txt`
-3. 如果用了 Python 3.12+，请切回 Python 3.11
-
-### Electron 无法连接后端
-
-1. 先运行 `scripts\dev\start.bat`
-2. 检查 `backend\data\backend_port.json` 是否生成
-3. 查看 Electron 或后端控制台日志
-
-### 优化构建失败
-
-1. 查看 `build-logs/optimized/frontend-build.log`
-2. 查看 `build-logs/optimized/backend-build.log`
-3. 查看 `build-logs/optimized/electron-build.log`
-
-### FFmpeg / yt-dlp 相关错误
-
-- 默认会在首次使用相关功能时自动下载
-- 如果网络受限，可手动放入 `backend\tools\bin\`
-- 也可以通过应用内“系统设置 -> 工具管理”重新安装
-
-## 📄 许可证
-
-MIT License
-
-## 🙏 致谢
-
-- [Electron](https://www.electronjs.org/)
-- [FastAPI](https://fastapi.tiangolo.com/)
-- [yt-dlp](https://github.com/yt-dlp/yt-dlp)
-- [faster-whisper](https://github.com/guillaumekln/faster-whisper)
-
----
-
-**VidFlow Team** © 2026
+[MIT License](LICENSE) · VidFlow Team
