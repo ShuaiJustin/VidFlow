@@ -1,116 +1,123 @@
-# VidFlow Desktop
+<p align="center">
+  <img src="resources/icons/icon-128.png" width="96" height="96" alt="VidFlow">
+</p>
 
-[![最新正式版](https://img.shields.io/github/v/release/ShuaiJustin/VidFlow?label=Release)](https://github.com/ShuaiJustin/VidFlow/releases/latest)
-[![CI](https://github.com/ShuaiJustin/VidFlow/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ShuaiJustin/VidFlow/actions/workflows/ci.yml)
-[![MIT License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+<h1 align="center">VidFlow Desktop</h1>
 
-VidFlow 是一款视频下载与字幕处理桌面应用。你可以在下载中心管理多个平台的任务，也可以为本地视频生成、翻译和烧录字幕。
+<p align="center">适用于 Windows 和 macOS 的视频下载与字幕处理工具</p>
 
-## 下载安装
+<p align="center">
+  <a href="https://github.com/ShuaiJustin/VidFlow/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/ShuaiJustin/VidFlow?label=release"></a>
+  <a href="https://github.com/ShuaiJustin/VidFlow/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/ShuaiJustin/VidFlow/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
+</p>
 
-[获取最新正式版](https://github.com/ShuaiJustin/VidFlow/releases/latest) · [查看所有版本](https://github.com/ShuaiJustin/VidFlow/releases)
+<p align="center">
+  <a href="https://github.com/ShuaiJustin/VidFlow/releases/latest"><strong>下载最新版</strong></a> ·
+  <a href="#快速开始">快速开始</a> ·
+  <a href="https://github.com/ShuaiJustin/VidFlow/releases">更新日志</a> ·
+  <a href="https://github.com/ShuaiJustin/VidFlow/issues">问题反馈</a>
+</p>
 
-### v1.0.8 安装包
+## 功能
 
-| 系统 | 下载 | 安装方式 |
+- **多平台下载**　支持 YouTube、哔哩哔哩、抖音、小红书、TikTok 等平台，可选择画质和文件格式。
+- **任务管理**　设置并发数和保存目录，查看下载队列、实时进度和历史记录。
+- **字幕处理**　使用 faster-whisper 为本地视频生成字幕，支持字幕翻译和视频烧录。
+- **平台登录**　按平台管理 Cookie，可读取浏览器中的登录状态，也可在受控浏览器中登录。
+- **工具管理**　在应用内安装和维护 yt-dlp、FFmpeg 及 AI 字幕所需组件。
+
+## 下载与安装
+
+[GitHub Releases](https://github.com/ShuaiJustin/VidFlow/releases/latest) 提供最新正式版。下表为 [v1.0.8](https://github.com/ShuaiJustin/VidFlow/releases/tag/v1.0.8) 的安装包直链。
+
+| 操作系统 | 处理器 | 安装包 |
 | --- | --- | --- |
-| Windows x64 | [下载 EXE](https://github.com/ShuaiJustin/VidFlow/releases/download/v1.0.8/VidFlow-Setup-1.0.8-x64.exe) | 运行安装程序，按提示完成安装 |
-| macOS · Apple Silicon | [下载 ARM64 DMG](https://github.com/ShuaiJustin/VidFlow/releases/download/v1.0.8/VidFlow-1.0.8-macOS-arm64.dmg) | 打开 DMG，将 VidFlow 拖入“应用程序” |
-| macOS · Intel | [下载 x64 DMG](https://github.com/ShuaiJustin/VidFlow/releases/download/v1.0.8/VidFlow-1.0.8-macOS-x64.dmg) | 打开 DMG，将 VidFlow 拖入“应用程序” |
+| Windows | Intel / AMD x64 | [下载 EXE](https://github.com/ShuaiJustin/VidFlow/releases/download/v1.0.8/VidFlow-Setup-1.0.8-x64.exe) |
+| macOS | Apple Silicon（M 系列） | [下载 ARM64 DMG](https://github.com/ShuaiJustin/VidFlow/releases/download/v1.0.8/VidFlow-1.0.8-macOS-arm64.dmg) |
+| macOS | Intel | [下载 x64 DMG](https://github.com/ShuaiJustin/VidFlow/releases/download/v1.0.8/VidFlow-1.0.8-macOS-x64.dmg) |
 
-在 Mac 的苹果菜单中打开“关于本机”。看到 Apple M 系列芯片时选 ARM64，看到 Intel 处理器时选 x64。当前 Mac 版本尚未经过 Apple 公证，首次打开时系统可能显示安全提示。
+**Windows** 用户运行安装程序并按提示完成安装。**macOS** 用户打开 DMG，将 VidFlow 拖入“应用程序”。如不确定 Mac 的处理器型号，可在苹果菜单中查看“关于本机”。
 
-### 已安装旧版？
+> [!NOTE]
+> macOS 版尚未经过 Apple 公证，首次打开时系统可能显示安全提示。
 
-1. 打开 **系统设置 → 高级设置 → 检查新版本**。如果旧版没有此入口，可直接下载上方安装包。
-2. 查看更新说明和安装包大小，点击 **下载更新**。客户端会验证更新描述文件的 Ed25519 签名和安装包的 SHA-512 摘要。
-3. 保存手头的工作。Windows 上点击 **立即重启**，应用会退出，安装完成后自动启动。Mac 上点击 **打开安装包**，手动替换“应用程序”中的旧版。
+已安装的用户可在 **系统设置 → 高级设置 → 检查新版本** 中获取更新。客户端会验证更新描述文件的签名和安装包的完整性。Windows 支持退出后自动安装，macOS 需手动替换应用。
 
-开启 **自动更新** 并点击 **保存设置** 后，下次启动约 5 秒时会检查一次，此后每 4 小时检查一次。发现新版时，应用会先提示你确认下载。
+## 快速开始
 
-## v1.0.8 更新内容
+1. 打开 **系统设置 → 下载设置**，选择保存目录、默认画质和格式，点击 **保存设置**。
+2. 在 **下载中心** 的 **新建下载任务** 区域粘贴视频链接，确认下载选项后开始下载。
+3. 在任务列表查看进度。若提示缺少下载或合并工具，前往 **系统设置 → 工具管理** 安装相应组件。
 
-- 修复启动时可能遗漏更新提示、重新检查后安装按钮消失的问题。
-- 改进系统设置保存、恢复默认值和工具安装进度显示。
-- 改进受控浏览器登录、Cookie 获取和平台匹配。
-- 修复多平台下载、任务队列、进度同步和删除任务时的问题。
+<details>
+<summary>视频需要登录才能访问？</summary>
 
-[查看本版发布说明](Docs/releases/v1.0.8.md)
+打开 **系统设置 → Cookie 管理**，选择目标平台和浏览器，尝试读取已有登录状态。也可以选择 **受控浏览器登录**，在弹出的浏览器中登录后，回到 VidFlow 点击 **完成登录**。
 
-## 第一次使用
+请仅下载你有权保存的内容。可用画质和格式取决于视频源及账号权限。
 
-### 下载视频
+</details>
 
-在 **下载中心 → 新建下载任务** 中粘贴视频链接，选择清晰度和格式后开始下载。可在 **系统设置 → 下载设置** 中调整保存目录、默认画质和并发任务数。
+## 本地开发
 
-支持 YouTube、哔哩哔哩、抖音、小红书、TikTok 等平台。实际可用的画质和格式取决于视频源及账号权限。请仅下载你有权保存的内容。
+项目使用 Electron、React 和 TypeScript 构建桌面界面，后端使用 Python、FastAPI 和 SQLite。建议使用 Node.js 22 和 Python 3.11。
 
-### 登录需要账号的平台
-
-打开 **系统设置 → Cookie 管理**，选择目标平台和浏览器。可以先尝试读取浏览器中的 Cookie，也可以直接选择 **受控浏览器登录**。在打开的浏览器中完成登录，回到 VidFlow 点击 **完成登录**。
-
-Cookie 可能包含登录凭据。提交问题反馈时，请勿附上 Cookie 文件、登录二维码或包含账号信息的截图。
-
-### 字幕和工具
-
-- 在 **系统设置 → 工具管理** 中检查或安装 yt-dlp、FFmpeg 等工具。下载或合并失败时，先检查相应工具的状态。
-- 使用 AI 生成字幕时，按提示安装 faster-whisper 和所需模型。字幕生成后可继续翻译或烧录到视频中。
-
-## 从源码运行
-
-普通用户可直接使用安装包。下面的命令供开发者在仓库根目录运行，建议使用与发布流程一致的 Node.js 22 和 Python 3.11。
-
-### Windows
-
-```bat
-scripts\dev\setup.bat
-scripts\dev\start.bat
+```sh
+git clone https://github.com/ShuaiJustin/VidFlow.git
+cd VidFlow
 ```
 
-### macOS
+**Windows（PowerShell）**
 
-```bash
+```powershell
+.\scripts\dev\setup.bat
+.\scripts\dev\start.bat
+```
+
+**macOS**
+
+```sh
 npm run setup:mac
 npm run dev:mac
 ```
 
-### 手动配置开发环境
+<details>
+<summary>手动配置、测试与构建</summary>
 
-```bash
+在仓库根目录安装依赖并创建虚拟环境。
+
+```sh
 npm ci
 npm ci --prefix frontend
 python -m venv backend/venv
 ```
 
-Windows PowerShell 执行 `.\backend\venv\Scripts\Activate.ps1`，macOS 执行 `source backend/venv/bin/activate`。激活虚拟环境后运行以下命令。
+在 PowerShell 中执行 `.\backend\venv\Scripts\Activate.ps1`，在 macOS 中执行 `source backend/venv/bin/activate`。激活后运行以下命令。
 
-```bash
+```sh
 python -m pip install -r backend/requirements.txt
 npm run dev
 ```
 
-前端使用 React、TypeScript 和 Vite，Electron 负责桌面窗口与系统集成，Python 后端使用 FastAPI 和 SQLite。开发时可从后端日志确认服务端口，访问 `http://127.0.0.1:<端口>/docs` 查看 API 文档。
-
-## 测试与打包
-
-| 命令 | 用途 |
+| 任务 | 命令 |
 | --- | --- |
-| `npm run test:updater` | 测试桌面更新器和发布描述文件生成 |
-| `npm --prefix frontend run test:run` | 运行前端测试 |
-| `npm --prefix frontend run lint` | 检查前端代码 |
-| `npm run build:frontend` | 构建前端 |
-| `npm run build:backend` | 打包 Python 后端 |
-| `npm run build:win` | 在 Windows 构建安装包 |
-| `npm run build-script:mac` | 在 macOS 运行打包脚本 |
+| 前端代码检查 | `npm --prefix frontend run lint` |
+| 前端测试 | `npm --prefix frontend run test:run` |
+| 更新器与发布元数据测试 | `npm run test:updater` |
+| 构建 Windows 安装包 | `npm run build:win` |
+| 构建 macOS 安装包 | `npm run build-script:mac` |
 
-Windows 也可运行 `scripts\build\build-optimized.bat` 进行精简构建，或运行 `scripts\build\build-release.bat` 选择单独的构建步骤。精简构建日志位于 `build-logs/optimized/`，安装包输出到 `dist-output/`。
+</details>
 
-正式版以根目录 `package.json` 的版本号为准。推送匹配的版本标签后，GitHub Actions 会构建 Windows x64、macOS ARM64 和 macOS x64 安装包，生成签名更新描述文件，再发布到 GitHub Releases。
+[开发脚本](scripts/docs/README.md) · [macOS 构建](scripts/docs/README-macOS.md) · [更新签名与发布流程](Docs/GITHUB_RELEASE_UPDATES.md)
 
-- [更新签名配置与发布流程](Docs/GITHUB_RELEASE_UPDATES.md)
-- [开发与构建脚本说明](scripts/docs/README.md)
-- [macOS 开发与构建说明](scripts/docs/README-macOS.md)
+## 问题反馈与贡献
+
+提交前请先搜索 [已有 Issues](https://github.com/ShuaiJustin/VidFlow/issues)。报告问题时，请提供系统版本、VidFlow 版本、复现步骤、预期结果和实际结果。请先移除日志或截图中的 Cookie、登录二维码和账号信息。
+
+欢迎提交 Pull Request。请说明改动目的、影响范围和验证方式，修复缺陷时请附上回归测试。
 
 ## 许可证
 
-[MIT License](LICENSE) · VidFlow Team
+本项目采用 [MIT 许可证](LICENSE)。
