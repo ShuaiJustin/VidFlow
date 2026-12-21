@@ -12,6 +12,7 @@ import yt_dlp
 
 from src.core.downloaders import cookie_manager, proxy_config
 from src.core.downloaders.downloader_factory import DownloaderFactory
+from src.core.downloaders.generic_downloader import _DeferredVideoParser
 from src.core.tool_manager import get_tool_manager
 
 
@@ -30,6 +31,15 @@ def local_clip(tmp_path_factory):
         "-f", "lavfi", "-i", "sine=frequency=440", "-t", "1.2", "-c:v", "libx264",
         "-c:a", "aac", str(directory / "clip.mp4"),
     ], check=True, timeout=30)
+    (directory / "home.html").write_text(
+        '<title>Home</title><video data-mp4-src="/preview.mp4"></video>'
+        '<span data-videolink="/clip.mp4?v=1&amp;lang=zh"></span>', encoding="utf-8")
+    (directory / "case.html").write_text(
+        '<title>Case</title><video poster="/cover.jpg" data-mp4-src="clip.mp4"></video>',
+        encoding="utf-8")
+    (directory / "gallery.html").write_text(
+        '<title>Gallery</title><video src="/clip.mp4"></video><video src="/second.mp4"></video>',
+        encoding="utf-8")
     with ThreadingHTTPServer(("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=str(directory))) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -107,3 +117,52 @@ async def test_local_output_formats(platform, link, local_clip, tmp_path, monkey
         streams = {item["codec_type"] for item in media["streams"]}
         assert streams == ({"audio"} if fmt in ("mp3", "m4a") else {"audio", "video"})
     assert all(path.is_file() for path in files)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("page,title", [("home.html", "Home"), ("case.html", "Case"), ("gallery.html", "Gallery (1)")])
+async def test_deferred_video_download(page, title, local_clip, tmp_path, monkeypatch):
+    media_url, ffmpeg, ffprobe = local_clip
+    monkeypatch.setattr(get_tool_manager(), "get_ffmpeg_path", lambda: ffmpeg)
+    monkeypatch.setattr(proxy_config, "_proxy_disabled", True)
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    url = media_url.replace("clip.mp4", page)
+    adapter = DownloaderFactory.get_generic_downloader(str(tmp_path))
+    adapter.enable_cache = False
+    info = await adapter.get_video_info(url)
+    assert info["title"] == title and info["formats"][0]["ext"] == "mp4"
+    result = await adapter.download_video(url, format_id="mp4")
+    assert result["title"] == title and result["filesize"] > 0
+    subprocess.run([ffprobe, "-v", "error", result["filename"]], check=True, timeout=15)
+
+
+def test_deferred_video_keeps_query_and_rejects_external_sources():
+    page = "https://example.org/case/"
+    parser = _DeferredVideoParser(page)
+    parser.feed(
+        '<span data-videolink="//other.example/foreign.mp4"></span>'
+        '<span data-videolink="file:///local.mp4"></span>'
+        '<video data-mp4-src="../movie.mp4?v=1&amp;lang=zh" poster="cover.jpg"></video>'
+    )
+    parser.close()
+    assert parser.video["formats"][0]["url"] == "https://example.org/movie.mp4?v=1&lang=zh"
+    assert parser.video["thumbnail"] == page + "cover.jpg"
+    assert parser.video["http_headers"]["Referer"] == page
+
+
+@pytest.mark.parametrize("page,attr,media", [
+    ("https://www.crystalcg.net/", "data-videolink", "https://media.shcrystal.com:1058/full.mp4"),
+    ("https://www.dji.com/", "data-layzr-src", "https://terra-1-g.djicdn.com/clip.mp4"),
+])
+def test_deferred_media_is_scoped_to_its_source_site(page, attr, media):
+    parser = _DeferredVideoParser(page)
+    parser.feed(f'<video><source {attr}="{media}"></video>')
+    assert parser.video["formats"][0]["url"] == media
+    for bad in (media.replace("https:", "http:"), media.replace(".com", ".com.example.org")):
+        parser = _DeferredVideoParser(page)
+        parser.feed(f'<video><source {attr}="{bad}"></video>')
+        assert parser.video is None
+    parser = _DeferredVideoParser("https://example.org/")
+    parser.feed(f'<video><source {attr}="{media}"></video>')
+    assert parser.video is None

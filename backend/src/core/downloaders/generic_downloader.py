@@ -9,9 +9,10 @@ from html.parser import HTMLParser
 from typing import Dict, Any, Optional, Callable
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 import httpx
 import yt_dlp
+from yt_dlp.extractor.generic import GenericIE
 from src.core.tool_manager import get_tool_manager
 from src.core.cookie_storage import cookiefile_for_ytdlp, read_cookie_file
 from src.core.cookie_helper import get_browser_page_capture
@@ -19,6 +20,78 @@ from .base_downloader import BaseDownloader, detect_platform
 from .proxy_config import get_ydl_proxy_opts
 
 logger = logging.getLogger(__name__)
+
+
+class _DeferredVideoParser(HTMLParser):
+    """Prefer an explicit play button over a looping background video."""
+
+    _MEDIA_HOSTS = {
+        'www.crystalcg.net': 'media.shcrystal.com:1058',
+        'www.dji.com': 'terra-1-g.djicdn.com',
+    }
+
+    def __init__(self, page_url):
+        super().__init__()
+        self.page_url = page_url
+        self.video = None
+        self.priority = 0
+
+    def _allowed_url(self, value):
+        if not value:
+            return None
+        try:
+            target = urlsplit(urljoin(self.page_url, value.strip()))
+            page = urlsplit(self.page_url)
+            if target.scheme not in ('https', 'http') or target.username is not None:
+                return None
+            if (target.scheme, target.netloc) == (page.scheme, page.netloc):
+                return target.geturl()
+            if (page.scheme == target.scheme == 'https'
+                    and self._MEDIA_HOSTS.get(page.netloc) == target.netloc):
+                return target.geturl()
+        except ValueError:
+            pass
+        return None
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        candidates = [(3, 'data-videolink')]
+        if tag in ('video', 'source'):
+            candidates.extend([(2, 'data-mp4-src'), (1, 'data-src'), (1, 'data-layzr-src')])
+        for priority, attr in candidates:
+            if priority <= self.priority:
+                continue
+            media = self._allowed_url(attrs.get(attr))
+            if media and urlsplit(media).path.lower().endswith('.mp4'):
+                self.priority = priority
+                self.video = {
+                    'formats': [{'url': media, 'ext': 'mp4', 'format_id': 'mp4'}],
+                    'thumbnail': self._allowed_url(attrs.get('poster') or attrs.get('data-vimglink')),
+                    'http_headers': {'Referer': self.page_url},
+                }
+
+
+class _DeferredGenericIE(GenericIE):
+    @classmethod
+    def ie_key(cls):
+        return GenericIE.ie_key()
+
+    def _extract_embeds(self, url, webpage, **kwargs):
+        entries = list(super()._extract_embeds(url, webpage, **kwargs))
+        if entries:
+            # Each desktop task represents one file. Leave external playlist extractors alone.
+            if len(entries) > 1 and all(
+                not item.get('_type') and item.get('formats')
+                and all(fmt.get('ext') == 'mp4' for fmt in item['formats'])
+                for item in entries
+            ):
+                return entries[:1]
+            return entries
+        # Reuse the page already fetched by yt-dlp, including its final redirect URL.
+        parser = _DeferredVideoParser(getattr(kwargs.get('urlh'), 'url', url))
+        parser.feed(webpage)
+        parser.close()
+        return [parser.video] if parser.video else []
 
 
 class _NextBuildIdParser(HTMLParser):
@@ -316,6 +389,8 @@ class GenericDownloader(BaseDownloader):
 
             def _extract_info():
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    if platform == "generic" and hasattr(ydl, "add_info_extractor"):
+                        ydl.add_info_extractor(_DeferredGenericIE())
                     return ydl.extract_info(url, download=False)
 
             with cookiefile_for_ytdlp(cookie_path) as ytdlp_cookie_path:
@@ -591,6 +666,8 @@ class GenericDownloader(BaseDownloader):
 
             def _download():
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    if platform == "generic" and hasattr(ydl, "add_info_extractor"):
+                        ydl.add_info_extractor(_DeferredGenericIE())
                     info = (
                         ydl.process_ie_result(resolved_info, download=True)
                         if resolved_info is not None
