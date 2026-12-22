@@ -60,6 +60,7 @@ def _snapshot(path: Path, inode: int, mtime_ns: int, size: int):
     counts = Counter()
     with path.open("rb") as stream:
         content = stream.read(size).decode("utf-8", errors="replace")
+    start = 0
     header = None
     message = []
     for number, line in enumerate(content.splitlines(), start=1):
