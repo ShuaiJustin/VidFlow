@@ -338,76 +338,27 @@ async def get_system_info():
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
-_GITHUB_VERSION_CACHE: Dict[str, Dict[str, Any]] = {}
-_GITHUB_VERSION_CACHE_LOCK: Optional[asyncio.Lock] = None
-_GITHUB_VERSION_CACHE_TTL_SECONDS = 600
-_GITHUB_VERSION_CACHE_ERROR_TTL_SECONDS = 60
+def parse_ffmpeg_version(output):
+    for line in output.splitlines():
+        if "version" not in line.lower():
+            continue
 
-async def _get_github_version(repo: str, timeout: float = 5.0) -> Optional[str]:
-    """
-    从 GitHub API 获取最新版本号
+        parts = line.split()
+        for index, part in enumerate(parts):
+            if part.lower() == "version" and index + 1 < len(parts):
+                return parts[index + 1]
+    return None
 
-    Args:
-        repo: GitHub 仓库，格式为 "owner/repo"（如 "yt-dlp/yt-dlp"）
-        timeout: 超时时间
+def parse_ytdlp_version(output):
+    for line in output.splitlines():
+        version = line.strip()
+        if version:
+            return version
+    return None
 
-    Returns:
-        版本字符串或 None
-    """
-    global _GITHUB_VERSION_CACHE_LOCK
-
-    if _GITHUB_VERSION_CACHE_LOCK is None:
-        _GITHUB_VERSION_CACHE_LOCK = asyncio.Lock()
-
-    loop = asyncio.get_running_loop()
-    now = loop.time()
-
-    try:
-        async with _GITHUB_VERSION_CACHE_LOCK:
-            cached = _GITHUB_VERSION_CACHE.get(repo)
-            if cached:
-                expires_at = cached.get("expires_at", 0)
-                if expires_at and expires_at > now:
-                    return cached.get("version")
-    except Exception:
-        pass
-
-    version: Optional[str] = None
-    try:
-        import aiohttp
-        from src.core.http_client import create_http_session
-
-        url = f"https://api.github.com/repos/{repo}/releases/latest"
-
-        async with create_http_session(timeout=aiohttp.ClientTimeout(total=timeout)) as session:
-            async with session.get(url, headers={"User-Agent": "VidFlow"}) as response:
-                if response.status == 200:
-                    data = await response.json()
-                    tag_name = data.get('tag_name', '')
-                    version = tag_name.lstrip('v')
-                    logger.info(f"[Version Check] GitHub {repo}: {version}")
-                else:
-                    logger.warning(f"[Version Check] GitHub {repo}: HTTP {response.status}")
-    except asyncio.TimeoutError:
-        logger.warning(f"[Version Check] GitHub {repo}: timeout")
-    except Exception as e:
-        logger.debug(f"[Version Check] GitHub {repo}: {type(e).__name__}: {e}")
-
-    try:
-        ttl = _GITHUB_VERSION_CACHE_TTL_SECONDS if version else _GITHUB_VERSION_CACHE_ERROR_TTL_SECONDS
-        cached_at = loop.time()
-        async with _GITHUB_VERSION_CACHE_LOCK:
-            _GITHUB_VERSION_CACHE[repo] = {
-                "version": version,
-                "expires_at": cached_at + ttl,
-            }
-    except Exception:
-        pass
-
-    return version
 
 # 工具版本缓存: { tool_path: (version_str, timestamp) }
-_version_cache: dict[str, tuple[Optional[str], float]] = {}
+_version_cache: dict[str, tuple[str, float, tuple[int, int]]] = {}
 _VERSION_CACHE_TTL = 60.0  # 缓存 60 秒
 
 
@@ -428,19 +379,19 @@ async def _get_tool_version(tool_path: str, version_arg: str, parse_fn=None, tim
     import os
     import time as _time
 
-    # 命中缓存则直接返回
+    # 绑定到文件，后台更新替换同一路径后不可沿用旧版本。
+    try:
+        stat = os.stat(tool_path)
+    except OSError:
+        return None
+    signature = (stat.st_size, stat.st_mtime_ns)
     cached = _version_cache.get(tool_path)
     if cached is not None:
-        cached_version, cached_at = cached
-        if _time.monotonic() - cached_at < _VERSION_CACHE_TTL:
+        cached_version, cached_at, cached_signature = cached
+        if cached_signature == signature and _time.monotonic() - cached_at < _VERSION_CACHE_TTL:
             return cached_version
 
     try:
-        if not os.path.exists(tool_path):
-            logger.warning(f"[Version Check] Tool not found: {tool_path}")
-            _version_cache[tool_path] = (None, _time.monotonic())
-            return None
-
         logger.debug(f"[Version Check] Getting version for: {tool_path} {version_arg}")
 
         process = await asyncio.create_subprocess_exec(
@@ -456,13 +407,14 @@ async def _get_tool_version(tool_path: str, version_arg: str, parse_fn=None, tim
             )
 
             output_raw = stdout or stderr
-            if output_raw:
+            if output_raw and process.returncode == 0:
                 output = output_raw.decode('utf-8', errors='ignore').strip()
                 if output:
                     logger.debug(f"[Version Check] Raw output: {output[:100]}")
                     result = parse_fn(output) if parse_fn else output[:50]
                     logger.info(f"[Version Check] {tool_path}: {result}")
-                    _version_cache[tool_path] = (result, _time.monotonic())
+                    if result:
+                        _version_cache[tool_path] = (result, _time.monotonic(), signature)
                     return result
 
             logger.warning(f"[Version Check] {tool_path} {version_arg}: no output (returncode={process.returncode})")
@@ -470,13 +422,12 @@ async def _get_tool_version(tool_path: str, version_arg: str, parse_fn=None, tim
             logger.warning(f"[Version Check] {tool_path} {version_arg}: timeout after {timeout}s")
             try:
                 process.kill()
+                await process.wait()
             except Exception:
                 pass
     except Exception as e:
         logger.error(f"[Version Check] {tool_path} {version_arg}: {type(e).__name__}: {e}")
 
-    # 超时或失败也缓存，避免反复重试
-    _version_cache[tool_path] = (None, _time.monotonic())
     return None
 
 @router.get("/tools/status", response_model=List[ToolStatus])
@@ -513,24 +464,6 @@ async def check_tools_status(force_refresh: bool = False):
     can_restore = ((BIN_DIR / executable).is_file() and (BUNDLED_BIN_DIR / executable).is_file()
                    and BIN_DIR.resolve() != BUNDLED_BIN_DIR.resolve())
 
-    def parse_ffmpeg_version(output):
-        for line in output.splitlines():
-            if "version" not in line.lower():
-                continue
-
-            parts = line.split()
-            for index, part in enumerate(parts):
-                if part.lower() == "version" and index + 1 < len(parts):
-                    return parts[index + 1]
-        return None
-
-    def parse_ytdlp_version(output):
-        for line in output.splitlines():
-            version = line.strip()
-            if version:
-                return version
-        return None
-
     async def get_ffmpeg_version():
         if not ffmpeg_path:
             return None
@@ -544,12 +477,16 @@ async def check_tools_status(force_refresh: bool = False):
     async def get_ytdlp_version():
         if not ytdlp_path:
             return None
-        return await _get_tool_version(
+        known = tool_mgr.installed_ytdlp_version(Path(ytdlp_path))
+        if isinstance(known, str) and not force_refresh:
+            return known
+        detected = await _get_tool_version(
             str(ytdlp_path),
             "--version",
             parse_ytdlp_version,
-            timeout=2.0,
+            timeout=8.0,
         )
+        return detected or (known if isinstance(known, str) else None)
 
     ffmpeg_version, ytdlp_version, playwright_status = await asyncio.gather(
         get_ffmpeg_version(),
@@ -582,7 +519,8 @@ async def check_tools_status(force_refresh: bool = False):
         path=str(ffmpeg_path) if ffmpeg_path else None,
         required=True,
         official_url="https://ffmpeg.org",
-        bundled=ffmpeg_bundled
+        bundled=ffmpeg_bundled,
+        updating=tool_mgr._updating_tools.get("ffmpeg", False)
     ))
 
     # 添加 yt-dlp 工具状态
@@ -757,172 +695,45 @@ async def websocket_endpoint(websocket: WebSocket):
         logger.error(f"WebSocket error: {e}")
         await ws_manager.disconnect(websocket)
 
+async def _install_binary(tool_id: str):
+    from src.core.tool_manager import get_tool_manager
+    from src.core.websocket_manager import get_ws_manager
+
+    manager = get_tool_manager()
+    ws = get_ws_manager()
+    manager.set_progress_callback(ws.send_tool_progress)
+    name = "FFmpeg" if tool_id == "ffmpeg" else "yt-dlp"
+    try:
+        updated = await manager.check_and_update_tool(tool_id)
+        path = await (manager.setup_ffmpeg() if tool_id == "ffmpeg" else manager.setup_ytdlp())
+        if updated:
+            _version_cache.pop(str(path), None)
+        version = manager.installed_ytdlp_version(Path(path)) if tool_id == "yt-dlp" else None
+        if not isinstance(version, str):
+            version = await _get_tool_version(
+                str(path), "-version" if tool_id == "ffmpeg" else "--version",
+                parse_ffmpeg_version if tool_id == "ffmpeg" else parse_ytdlp_version,
+                timeout=45.0 if tool_id == "yt-dlp" else 8.0,
+            )
+        return {
+            "success": True, "updated": updated, "path": str(path),
+            "version": version or "unknown",
+            "message": f"{name} 安装或更新完成" if updated else f"{name} 已是最新版本",
+        }
+    except Exception as error:
+        detail = str(error) or "下载超时，请检查网络后重试"
+        raise HTTPException(status_code=500, detail=detail) from error
+
+
 @router.post("/tools/install/ffmpeg")
 async def install_ffmpeg():
-    """检查并更新 FFmpeg"""
-    try:
-        from src.core.tool_manager import get_tool_manager, BIN_DIR
-        from src.core.websocket_manager import get_ws_manager
+    return await _install_binary("ffmpeg")
 
-        tool_mgr = get_tool_manager()
-        ws_manager = get_ws_manager()
-
-        # 设置进度回调
-        async def progress_callback(tool_id: str, progress: int, message: str):
-            await ws_manager.send_tool_progress(tool_id, progress, message)
-
-        tool_mgr.set_progress_callback(progress_callback)
-
-        # 获取远程版本（使用 BtbN/FFmpeg-Builds 仓库）
-        remote_version = await _get_github_version("BtbN/FFmpeg-Builds", timeout=5.0)
-        logger.info(f"[Tools] GitHub FFmpeg-Builds version: {remote_version}")
-
-        if not remote_version:
-            logger.warning("[Tools] Failed to get FFmpeg version from GitHub, will update anyway")
-            # 无法获取远程版本，进行更新以确保最新
-            await tool_mgr.download_ffmpeg()
-            ffmpeg_path = await tool_mgr.setup_ffmpeg()
-            tool_mgr.ffmpeg_path = ffmpeg_path
-            _version_cache.pop(str(ffmpeg_path), None)
-            return {
-                "success": True,
-                "message": "FFmpeg 更新完成",
-                "path": str(ffmpeg_path),
-                "updated": True,
-                "version": "unknown"
-            }
-
-        # 读取本地版本记录文件
-        version_file = BIN_DIR / ".ffmpeg_version"
-        local_version = None
-        if version_file.exists():
-            try:
-                local_version = version_file.read_text().strip()
-            except Exception as e:
-                logger.debug(f"[Tools] Failed to read local version: {e}")
-
-        logger.info(f"[Tools] FFmpeg version check: local={local_version}, remote={remote_version}")
-
-        # 比较版本
-        if local_version == remote_version and (BIN_DIR / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")).is_file():
-            # 版本相同，无需更新
-            logger.info(f"[Tools] FFmpeg is already up to date: {remote_version}")
-            return {
-                "success": True,
-                "message": f"FFmpeg 已是最新版本 ({remote_version})",
-                "path": str(await tool_mgr.setup_ffmpeg()),
-                "updated": False,
-                "version": remote_version
-            }
-
-        # 版本不同或无本地版本记录，进行更新
-        logger.info(f"[Tools] FFmpeg version mismatch, updating from {local_version} to {remote_version}...")
-        await tool_mgr.download_ffmpeg()
-        ffmpeg_path = await tool_mgr.setup_ffmpeg()
-        tool_mgr.ffmpeg_path = ffmpeg_path
-        _version_cache.pop(str(ffmpeg_path), None)
-
-        # 保存版本号到文件
-        try:
-            version_file.write_text(remote_version)
-            logger.info(f"[Tools] Saved FFmpeg version: {remote_version}")
-        except Exception as e:
-            logger.warning(f"[Tools] Failed to save version file: {e}")
-
-        return {
-            "success": True,
-            "message": f"FFmpeg 更新成功 (版本: {remote_version})",
-            "path": str(ffmpeg_path),
-            "updated": True,
-            "version": remote_version
-        }
-    except Exception as e:
-        logger.error(f"[Tools] FFmpeg install error: {type(e).__name__}: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"安装失败: {str(e)}")
 
 @router.post("/tools/install/ytdlp")
 async def install_ytdlp():
-    """检查并更新 yt-dlp"""
-    try:
-        from src.core.tool_manager import get_tool_manager, BIN_DIR
-        from src.core.websocket_manager import get_ws_manager
-        import json
+    return await _install_binary("yt-dlp")
 
-        tool_mgr = get_tool_manager()
-        ws_manager = get_ws_manager()
-
-        # 设置进度回调
-        async def progress_callback(tool_id: str, progress: int, message: str):
-            await ws_manager.send_tool_progress(tool_id, progress, message)
-
-        tool_mgr.set_progress_callback(progress_callback)
-
-        # 获取远程版本
-        remote_version = await _get_github_version("yt-dlp/yt-dlp", timeout=5.0)
-        logger.info(f"[Tools] GitHub yt-dlp version: {remote_version}")
-
-        if not remote_version:
-            logger.warning("[Tools] Failed to get yt-dlp version from GitHub, will update anyway")
-            # 无法获取远程版本，进行更新以确保最新
-            await tool_mgr.download_ytdlp()
-            ytdlp_path = await tool_mgr.setup_ytdlp()
-            tool_mgr.ytdlp_path = ytdlp_path
-            _version_cache.pop(str(ytdlp_path), None)
-            return {
-                "success": True,
-                "message": "yt-dlp 更新完成",
-                "path": str(ytdlp_path),
-                "updated": True,
-                "version": "unknown"
-            }
-
-        # 读取本地版本记录文件
-        version_file = BIN_DIR / ".ytdlp_version"
-        local_version = None
-        if version_file.exists():
-            try:
-                local_version = version_file.read_text().strip()
-            except Exception as e:
-                logger.debug(f"[Tools] Failed to read local version: {e}")
-
-        logger.info(f"[Tools] yt-dlp version check: local={local_version}, remote={remote_version}")
-
-        # 比较版本
-        if local_version == remote_version and (BIN_DIR / ("yt-dlp.exe" if os.name == "nt" else "yt-dlp")).is_file():
-            # 版本相同，无需更新
-            logger.info(f"[Tools] yt-dlp is already up to date: {remote_version}")
-            return {
-                "success": True,
-                "message": f"yt-dlp 已是最新版本 ({remote_version})",
-                "path": str(await tool_mgr.setup_ytdlp()),
-                "updated": False,
-                "version": remote_version
-            }
-
-        # 版本不同或无本地版本记录，进行更新
-        logger.info(f"[Tools] yt-dlp version mismatch, updating from {local_version} to {remote_version}...")
-        await tool_mgr.download_ytdlp()
-        ytdlp_path = await tool_mgr.setup_ytdlp()
-        tool_mgr.ytdlp_path = ytdlp_path
-        _version_cache.pop(str(ytdlp_path), None)
-
-        # 保存版本号到文件
-        try:
-            version_file.write_text(remote_version)
-            logger.info(f"[Tools] Saved yt-dlp version: {remote_version}")
-        except Exception as e:
-            logger.warning(f"[Tools] Failed to save version file: {e}")
-
-        return {
-            "success": True,
-            "message": f"yt-dlp 更新成功 (版本: {remote_version})",
-            "path": str(ytdlp_path),
-            "updated": True,
-            "version": remote_version
-        }
-    except Exception as e:
-        logger.error(f"[Tools] yt-dlp install error: {type(e).__name__}: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"安装失败: {str(e)}")
 
 @router.post("/tools/install/playwright")
 async def install_playwright(background_tasks: BackgroundTasks = None):
@@ -1020,7 +831,7 @@ async def download_ytdlp():
         import asyncio
 
         async def download_task():
-            await tool_mgr.download_ytdlp()
+            await tool_mgr.check_and_update_tool("yt-dlp")
 
         # 创建后台任务（不等待完成）
         t = asyncio.create_task(download_task())
@@ -1045,7 +856,12 @@ async def reset_ytdlp_to_bundled():
         if not bundled.is_file() or downloaded.resolve() == bundled.resolve():
             raise HTTPException(status_code=409, detail="未找到独立的内置版本，已保留现有工具")
 
+        manager = get_tool_manager()
+        if manager._updating_tools.get("ytdlp"):
+            raise HTTPException(status_code=409, detail="yt-dlp 正在更新，请稍后再恢复")
         downloaded.unlink(missing_ok=True)
+        if manager.tools_meta.pop("yt-dlp", None) is not None:
+            manager._save_tools_meta()
         (BIN_DIR / ".ytdlp_version").unlink(missing_ok=True)
         get_tool_manager().ytdlp_path = bundled
         _version_cache.pop(str(downloaded), None)
@@ -1059,30 +875,22 @@ async def reset_ytdlp_to_bundled():
 @router.post("/tools/install/whisper")
 async def install_whisper():
     """自动安装 faster-whisper（兼容旧接口）"""
+    from src.core.tool_manager import get_tool_manager
+    from src.core.websocket_manager import get_ws_manager
+
+    ws = get_ws_manager()
+    await ws.send_tool_progress("faster-whisper", 0, "开始安装 faster-whisper...")
     try:
-        from src.core.tool_manager import get_tool_manager
-        from src.core.websocket_manager import get_ws_manager
+        if not await get_tool_manager().install_faster_whisper():
+            raise RuntimeError("faster-whisper 安装失败")
+    except Exception as error:
+        await ws.send_tool_error("faster-whisper", str(error) or "安装失败")
+        raise HTTPException(status_code=500, detail=str(error) or "安装失败") from error
+    finally:
+        _clear_ai_status_cache()
+    await ws.send_tool_progress("faster-whisper", 100, "安装完成")
+    return {"success": True, "message": "faster-whisper 安装成功"}
 
-        tool_mgr = get_tool_manager()
-        ws_manager = get_ws_manager()
-
-        # 发送开始通知
-        await ws_manager.send_tool_progress("faster-whisper", 0, "开始安装 faster-whisper...")
-
-        success = await tool_mgr.install_faster_whisper()
-
-        if success:
-            await ws_manager.send_tool_progress("faster-whisper", 100, "安装完成")
-            return {
-                "success": True,
-                "message": "faster-whisper 安装成功"
-            }
-        else:
-            await ws_manager.send_tool_progress("faster-whisper", 0, "安装失败")
-            raise HTTPException(status_code=500, detail="安装失败")
-    except Exception as e:
-        await ws_manager.send_tool_progress("faster-whisper", 0, f"安装失败: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"安装失败: {str(e)}")
 
 # ===== 新增：AI 工具管理 API =====
 
@@ -1294,15 +1102,19 @@ async def install_all_tools():
         results = await tool_mgr.setup_all_tools()
 
         # 安装 faster-whisper
-        whisper_success = await tool_mgr.install_faster_whisper()
+        try:
+            whisper_success = await tool_mgr.install_faster_whisper()
+        finally:
+            _clear_ai_status_cache()
         results['faster-whisper'] = {
             'success': whisper_success,
             'message': '安装成功' if whisper_success else '安装失败'
         }
 
+        failed = [name for name, result in results.items() if not result.get("success")]
         return {
-            "success": True,
-            "message": "工具安装完成",
+            "success": not failed,
+            "message": "安装失败：" + "、".join(failed) if failed else "工具安装完成",
             "results": results
         }
     except Exception as e:

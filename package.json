@@ -1,6 +1,6 @@
 {
     "name": "vidflow-desktop",
-    "version": "1.0.9",
+    "version": "1.0.10",
     "description": "VidFlow",
     "main": "electron/main.js",
     "scripts": {

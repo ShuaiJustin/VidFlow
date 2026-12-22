@@ -634,10 +634,15 @@ export async function invoke(command: string, args?: any): Promise<any> {
         link.href = url;
         link.setAttribute('download', `vidflow_logs_${new Date().toISOString().split('T')[0]}.log`);
         document.body.appendChild(link);
-        link.click();
-        link.remove();
+        try {
+          link.click();
+        } finally {
+          link.remove();
+          setTimeout(() => window.URL.revokeObjectURL(url), 30000);
+        }
         return { success: true };
       } catch (error: any) {
+        if (error.response?.status === 404) throw new Error('日志文件不存在');
         throw new Error(error.response?.data?.detail || '下载失败');
       }
     },

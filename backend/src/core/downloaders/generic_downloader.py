@@ -26,6 +26,7 @@ class _DeferredVideoParser(HTMLParser):
     """Prefer an explicit play button over a looping background video."""
 
     _MEDIA_HOSTS = {
+        'www.shcrystal.com': 'media.shcrystal.com:1058',
         'www.crystalcg.net': 'media.shcrystal.com:1058',
         'www.dji.com': 'terra-1-g.djicdn.com',
     }

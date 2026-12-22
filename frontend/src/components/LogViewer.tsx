@@ -50,6 +50,8 @@ interface LogStats {
   last_modified: string;
 }
 
+const PAGE_SIZE = 200;
+
 export function LogViewer() {
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [stats, setStats] = useState<LogStats | null>(null);
@@ -59,13 +61,20 @@ export function LogViewer() {
   const [levelFilter, setLevelFilter] = useState<string>('ALL');
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [showClearDialog, setShowClearDialog] = useState(false);
-  const scrollRef = useRef<HTMLDivElement>(null);
+  const [page, setPage] = useState(0);
+  const [hasNext, setHasNext] = useState(false);
+  const [loadError, setLoadError] = useState(false);
+  const [clearing, setClearing] = useState(false);
+  const requestId = useRef(0);
+  const busy = useRef(false);
+  const firstLine = useRef<number>();
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout>>();
 
   // 搜索防抖：输入停止 400ms 后才触发查询
   useEffect(() => {
     debounceTimerRef.current = setTimeout(() => {
       setDebouncedSearch(searchQuery);
+      setPage(0);
     }, 400);
     return () => clearTimeout(debounceTimerRef.current);
   }, [searchQuery]);
@@ -73,56 +82,70 @@ export function LogViewer() {
   // 切换日志级别过滤
   const handleLevelChange = (newLevel: string) => {
     setLevelFilter(newLevel);
+    setPage(0);
   };
 
-  // 获取日志
-  const fetchLogs = useCallback(async () => {
+  const refresh = useCallback(async () => {
+    if (clearing) return;
+    const id = ++requestId.current;
+    busy.current = true;
+    setLoading(true);
     try {
-      setLoading(true);
-      const params: any = { limit: 200 };
-
-      if (levelFilter !== 'ALL') {
-        params.level = levelFilter;
-      }
-
-      if (debouncedSearch.trim()) {
-        params.search = debouncedSearch.trim();
-      }
-
-      const result = await invoke('get_logs', params);
-      setLogs(result || []);
-    } catch (error) {
-      console.error('获取日志失败:', error);
-      toast.error('加载失败', { description: '无法获取日志数据' });
+      const [items, summary] = await Promise.all([
+        invoke('get_logs', {
+          limit: PAGE_SIZE + 1, offset: page * PAGE_SIZE,
+          through_line: page > 0 ? firstLine.current : undefined,
+          level: levelFilter === 'ALL' ? undefined : levelFilter,
+          search: debouncedSearch.trim() || undefined,
+        }),
+        invoke('get_log_stats'),
+      ]);
+      if (id !== requestId.current) return;
+      if (!Array.isArray(items) || !summary) throw new Error('日志响应无效');
+      if (!page) firstLine.current = items[0]?.line_number;
+      setLogs(items.slice(0, PAGE_SIZE));
+      setHasNext(items.length > PAGE_SIZE);
+      setStats(summary);
+      setLoadError(false);
+    } catch {
+      if (id === requestId.current) setLoadError(true);
     } finally {
-      setLoading(false);
+      if (id === requestId.current) {
+        busy.current = false;
+        setLoading(false);
+      }
     }
-  }, [levelFilter, debouncedSearch]);
+  }, [levelFilter, debouncedSearch, page, clearing]);
 
-  // 获取统计
-  const fetchStats = useCallback(async () => {
-    try {
-      const result = await invoke('get_log_stats');
-      setStats(result);
-    } catch (error) {
-      console.error('获取统计失败:', error);
-    }
-  }, []);
-
-  // 自动刷新
   useEffect(() => {
-    fetchLogs();
-    fetchStats();
+    setLogs([]);
+    setHasNext(false);
+    void refresh();
+    return () => { requestId.current++; };
+  }, [refresh]);
 
-    if (autoRefresh) {
-      const interval = setInterval(() => {
-        fetchLogs();
-        fetchStats();
-      }, 3000); // 每3秒刷新
+  useEffect(() => {
+    if (!autoRefresh || clearing || page !== 0) return;
+    const tick = () => {
+      if (!document.hidden && !busy.current) void refresh();
+    };
+    const timer = setInterval(tick, 3000);
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', tick);
+    };
+  }, [autoRefresh, clearing, page, refresh]);
 
-      return () => clearInterval(interval);
+  const toggleRefresh = () => {
+    if (!autoRefresh || page > 0) {
+      setAutoRefresh(true);
+      if (page) setPage(0);
+      else void refresh();
+    } else {
+      setAutoRefresh(false);
     }
-  }, [fetchLogs, fetchStats, autoRefresh]);
+  };
 
   // 打开清空确认对话框
   const handleClearClick = () => {
@@ -132,15 +155,21 @@ export function LogViewer() {
   // 确认清空日志
   const handleConfirmClear = async () => {
     setShowClearDialog(false);
+    requestId.current++;
+    setClearing(true);
     try {
-      await invoke('clear_logs');
+      const result = await invoke('clear_logs');
+      if (!result?.success) throw new Error(result?.message || '清空失败');
       toast.success('日志已清空');
       setLogs([]);
-      await fetchStats();
+      setStats(null);
+      setPage(0);
     } catch (error) {
       toast.error('清空失败', {
         description: error instanceof Error ? error.message : '操作失败'
       });
+    } finally {
+      setClearing(false);
     }
   };
 
@@ -148,7 +177,7 @@ export function LogViewer() {
   const handleDownloadLogs = async () => {
     try {
       await invoke('download_logs');
-      toast.success('日志下载成功');
+      toast.success('已发起日志下载');
     } catch (error) {
       toast.error('下载失败', {
         description: error instanceof Error ? error.message : '下载失败'
@@ -160,9 +189,9 @@ export function LogViewer() {
   const handleOpenLogFolder = async () => {
     try {
       const result = await invoke('get_log_path') as { success: boolean; path: string };
-      if (result?.path) {
-        await invoke('open_folder', { path: result.path });
-      }
+      if (!result?.path) throw new Error('无法获取日志目录');
+      const opened = await invoke('open_folder', { path: result.path });
+      if (!opened?.success) throw new Error('无法打开日志目录');
     } catch (error) {
       toast.error('打开失败', {
         description: error instanceof Error ? error.message : '无法打开日志目录'
@@ -173,11 +202,12 @@ export function LogViewer() {
   // 获取级别样式
   const getLevelBadge = (level: string) => {
     switch (level) {
+      case 'CRITICAL':
       case 'ERROR':
         return (
           <Badge variant="destructive" className="gap-1">
             <AlertCircle className="size-3" />
-            ERROR
+            {level}
           </Badge>
         );
       case 'WARNING':
@@ -281,21 +311,21 @@ export function LogViewer() {
       {/* 日志查看器 */}
       <Card>
         <CardHeader>
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <CardTitle>日志记录</CardTitle>
             <CardDescription>
-              实时显示最近 200 条日志，{autoRefresh ? '自动刷新中' : '已暂停自动刷新'}
+              当前日志文件 · 每页 {PAGE_SIZE} 条 · {autoRefresh && page === 0 ? '自动刷新中' : '已暂停自动刷新'}
               {stats && ` · 文件大小: ${formatFileSize(stats.file_size)}`}
             </CardDescription>
           </div>
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() => setAutoRefresh(!autoRefresh)}
+                onClick={toggleRefresh}
               >
-                {autoRefresh ? (
+                {autoRefresh && page === 0 ? (
                   <>
                     <Pause className="size-4 mr-2" />
                     暂停刷新
@@ -310,8 +340,8 @@ export function LogViewer() {
               <Button
                 variant="outline"
                 size="sm"
-                onClick={fetchLogs}
-                disabled={loading}
+                onClick={refresh}
+                disabled={loading || clearing}
               >
                 <RefreshCw className={`size-4 mr-2 ${loading ? 'animate-spin' : ''}`} />
                 刷新
@@ -327,6 +357,7 @@ export function LogViewer() {
               <Button
                 variant="outline"
                 size="sm"
+                title="下载当前完整日志，分享前请检查隐私信息"
                 onClick={handleDownloadLogs}
               >
                 <Download className="size-4 mr-2" />
@@ -335,6 +366,7 @@ export function LogViewer() {
               <Button
                 variant="destructive"
                 size="sm"
+                disabled={clearing}
                 onClick={handleClearClick}
               >
                 <Trash2 className="size-4 mr-2" />
@@ -345,19 +377,20 @@ export function LogViewer() {
         </CardHeader>
         <CardContent className="space-y-4">
           {/* 过滤和搜索 */}
-          <div className="flex gap-4">
-            <div className="flex-1">
+          <div className="flex flex-wrap gap-4">
+            <div className="min-w-48 flex-1">
               <div className="relative">
                 <Search className="absolute left-3 top-1/2 -translate-y-1/2 size-4 text-muted-foreground" />
                 <Input
-                  placeholder="搜索日志内容..."
+                  placeholder="搜索日志内容或模块名..."
+                  aria-label="搜索日志"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   className="pl-10"
                 />
               </div>
             </div>
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
               <Button
                 variant={levelFilter === 'ALL' ? 'default' : 'outline'}
                 size="sm"
@@ -403,13 +436,14 @@ export function LogViewer() {
 
           <Separator />
 
+          {loadError && <p role="alert" className="text-sm text-destructive">日志刷新失败，请重试。已显示的内容可能不是最新记录。</p>}
           {/* 日志列表 */}
-          <ScrollArea className="h-[500px] w-full rounded-md border" ref={scrollRef}>
+          <ScrollArea className="h-[500px] w-full rounded-md border" key={JSON.stringify([page, levelFilter, debouncedSearch])}>
             <div className="p-4 space-y-2 font-mono text-sm select-text">
               {logs.length === 0 ? (
                 <div className="text-center py-12 text-muted-foreground">
                   <FileText className="size-12 mx-auto mb-4 opacity-20" />
-                  {levelFilter !== 'ALL' ? (
+                  {loading || clearing ? <p>正在加载日志…</p> : loadError ? <p>无法读取日志</p> : page > 0 ? <p>此页已无记录，请返回上一页</p> : levelFilter !== 'ALL' && !debouncedSearch ? (
                     <>
                       <p className="font-medium">暂无 {levelFilter} 级别的日志</p>
                       <p className="text-xs mt-2">点击"全部"查看所有日志</p>
@@ -428,7 +462,7 @@ export function LogViewer() {
                   <div
                     key={`${log.line_number}-${index}`}
                     className={`p-2 rounded hover:bg-muted/50 transition-colors cursor-text ${
-                      log.level === 'ERROR' ? 'bg-red-50 dark:bg-red-950/20' :
+                      ['ERROR', 'CRITICAL'].includes(log.level) ? 'bg-red-50 dark:bg-red-950/20' :
                       log.level === 'WARNING' ? 'bg-yellow-50 dark:bg-yellow-950/20' :
                       ''
                     }`}
@@ -441,7 +475,7 @@ export function LogViewer() {
                       <span className="text-muted-foreground text-xs mt-0.5 w-32 flex-shrink-0 truncate select-text">
                         {log.logger}
                       </span>
-                      <span className="flex-1 break-words select-text whitespace-pre-wrap">{log.message}</span>
+                      <span className="min-w-0 flex-1 break-all select-text whitespace-pre-wrap">{log.message}</span>
                     </div>
                   </div>
                 ))
@@ -449,9 +483,11 @@ export function LogViewer() {
             </div>
           </ScrollArea>
 
-          {logs.length > 0 && (
-            <div className="text-sm text-muted-foreground text-center">
-              显示最近 {logs.length} 条日志
+          {(logs.length > 0 || page > 0) && (
+            <div className="flex items-center justify-center gap-3 text-sm text-muted-foreground">
+              <Button variant="outline" size="sm" disabled={loading || page === 0} onClick={() => setPage(page - 1)}>上一页</Button>
+              第 {page + 1} 页 · 本页 {logs.length} 条
+              <Button variant="outline" size="sm" disabled={loading || !hasNext} onClick={() => setPage(page + 1)}>下一页</Button>
             </div>
           )}
         </CardContent>
@@ -463,7 +499,7 @@ export function LogViewer() {
           <AlertDialogHeader>
             <AlertDialogTitle>确认清空日志</AlertDialogTitle>
             <AlertDialogDescription>
-              确定要清空所有日志吗？此操作不可撤销。
+              确定要清空当前日志文件吗？历史归档不受影响，此操作不可撤销。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { ToolsConfig } from '../../components/ToolsConfig';
 
 vi.mock('../../components/TauriIntegration', () => ({ getApiBaseUrl: () => 'http://localhost' }));
@@ -30,6 +30,16 @@ describe('tools panel', () => {
     expect(screen.getByText('恢复默认').closest('button')).toBeEnabled();
     fireEvent.click(screen.getByText('自动安装'));
     await waitFor(() => expect(screen.getByText('自动安装').closest('button')).toBeEnabled());
+  });
+
+  it('keeps fresh status when an earlier poll finishes late', async () => {
+    let resolveOld!: (value: Response) => void;
+    vi.mocked(fetch).mockImplementationOnce(() => new Promise<Response>(resolve => { resolveOld = resolve; }));
+    render(<ToolsConfig />);
+    fireEvent(document, new Event('visibilitychange'));
+    expect(await screen.findByText('yt-dlp')).toBeVisible();
+    await act(async () => { resolveOld(new Response('[]')); });
+    expect(screen.getByText('yt-dlp')).toBeVisible();
   });
 
   it('distinguishes unavailable status from a missing installation and allows a refresh', async () => {

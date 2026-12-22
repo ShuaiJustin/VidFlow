@@ -40,3 +40,19 @@ def test_select_page_target_prefers_the_requested_xinpianchang_work():
     )
 
     assert target['webSocketDebuggerUrl'] == 'ws://127.0.0.1/work'
+
+
+def test_temporary_chrome_accepts_redirect_and_removes_profile(monkeypatch):
+    from src.core import chrome_cdp
+
+    session = chrome_cdp.ChromeCdpSession(Path("chrome"), None)
+    try:
+        session.port = 45678
+        session.target_url = "https://www.youtube.com/"
+        redirect = {"type": "page", "url": "https://accounts.google.com/", "webSocketDebuggerUrl": "ws://127.0.0.1/page"}
+        monkeypatch.setattr(chrome_cdp, "_read_json", lambda url: [{"type": "worker"}, redirect])
+        assert session.current_target() == redirect
+        assert session.profile_dir.is_dir()
+    finally:
+        session.close()
+    assert not session.profile_dir.exists()

@@ -118,3 +118,29 @@ async def test_unexpected_cdp_start_failure_closes_partial_session(manager, monk
     assert result["status"] == "error"
     session.close.assert_called_once()
     assert not manager.is_running
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", sorted(set(helper.PLATFORM_URLS) - {"xinpianchang"}))
+async def test_local_chrome_skips_driver_and_uses_temporary_profile(manager, monkeypatch, platform):
+    session = Mock()
+    session.start.return_value = {"current_url": helper.PLATFORM_URLS[platform]}
+    factory = Mock(return_value=session)
+    monkeypatch.setattr(helper, "ChromeCdpSession", factory)
+    monkeypatch.setattr(helper, "find_chrome_executable", lambda: "test-chrome")
+    monkeypatch.setattr(manager, "is_selenium_available", lambda: False)
+    result = await manager.start_browser(platform, "chrome", "https://example.org/")
+    assert result["status"] == "success"
+    factory.assert_called_once_with("test-chrome", None)
+    session.start.assert_called_once_with(helper.PLATFORM_URLS[platform])
+    await manager.close_browser()
+    session.close.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("browser", ["chrome", "edge", "firefox"])
+async def test_selenium_fallback_when_no_local_chrome(manager, monkeypatch, browser):
+    monkeypatch.setattr(helper, "find_chrome_executable", lambda: None)
+    monkeypatch.setattr(manager, "is_selenium_available", lambda: False)
+    result = await manager.start_browser("youtube", browser)
+    assert result["error_code"] == "SELENIUM_NOT_INSTALLED"
+    assert not manager.is_running

@@ -152,6 +152,8 @@ def test_deferred_video_keeps_query_and_rejects_external_sources():
 
 
 @pytest.mark.parametrize("page,attr,media", [
+    ("https://www.shcrystal.com/", "data-videolink", "https://media.shcrystal.com:1058/full.mp4"),
+    ("https://www.shcrystal.com/case/case311/", "data-mp4-src", "https://media.shcrystal.com:1058/full.mp4"),
     ("https://www.crystalcg.net/", "data-videolink", "https://media.shcrystal.com:1058/full.mp4"),
     ("https://www.dji.com/", "data-layzr-src", "https://terra-1-g.djicdn.com/clip.mp4"),
 ])

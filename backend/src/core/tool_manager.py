@@ -5,6 +5,8 @@ import os
 import sys
 import zipfile
 import tarfile
+import tempfile
+import subprocess
 import shutil
 import platform
 import logging
@@ -13,7 +15,7 @@ import aiohttp
 import json
 import time
 from pathlib import Path
-from typing import Optional, Tuple, Callable, Awaitable
+from typing import Optional, Callable, Awaitable
 from .config_manager import DATA_DIR
 from .http_client import create_http_session
 
@@ -312,7 +314,7 @@ class ToolManager:
         self.progress_callback: Optional[Callable[[str, int, str], Awaitable[None]]] = None
         self._updating_tools = {}  # 追踪工具更新状态 {tool_id: bool}
         self._auto_update_task: Optional[asyncio.Task] = None
-        self._update_lock = asyncio.Lock()  # 防止并发更新
+        self._update_locks = {name: asyncio.Lock() for name in ("ffmpeg", "yt-dlp")}
         self.auto_update_enabled = os.environ.get("TOOLS_AUTO_UPDATE_ENABLED", "true").lower() == "true"
         try:
             self.auto_update_interval_hours = int(os.environ.get("TOOLS_AUTO_UPDATE_INTERVAL_HOURS", "24"))
@@ -346,6 +348,7 @@ class ToolManager:
         self._playwright_status_cache: Optional[dict] = None
         self._playwright_status_cache_time = 0.0
         self._playwright_status_lock = asyncio.Lock()
+        self._playwright_install_lock = asyncio.Lock()
 
     def _load_tools_meta(self) -> dict:
         if TOOLS_META_PATH.exists():
@@ -602,13 +605,11 @@ class ToolManager:
         interval_seconds = max(self.AUTO_UPDATE_MIN_INTERVAL, interval_hours * 3600)
 
         while True:
-            try:
-                logger.info("[Tools] Auto-update: start check")
-                await self.check_and_update_tool("yt-dlp")
-                await self.check_and_update_tool("ffmpeg")
-                logger.info("[Tools] Auto-update: completed")
-            except Exception as e:
-                logger.error(f"[Tools] Auto-update failed: {e}", exc_info=True)
+            for tool in ("yt-dlp", "ffmpeg"):
+                try:
+                    await self.check_and_update_tool(tool)
+                except Exception as error:
+                    logger.warning("[Tools] %s 自动更新失败: %s", tool, type(error).__name__)
 
             await asyncio.sleep(interval_seconds)
 
@@ -631,7 +632,7 @@ class ToolManager:
                     timeout=self.HEAD_TIMEOUT,
                     proxy=self.proxy
                 ) as resp:
-                    if resp.status < 400:
+                    if resp.status < 400 and (resp.headers.get("ETag") or resp.headers.get("Last-Modified")):
                         headers["etag"] = resp.headers.get("ETag")
                         headers["last_modified"] = resp.headers.get("Last-Modified")
         except Exception as e:
@@ -648,7 +649,7 @@ class ToolManager:
                         proxy=self.proxy,
                         headers={"Range": "bytes=0-0"}
                     ) as resp:
-                        if resp.status < 400:
+                        if resp.status < 400 and (resp.headers.get("ETag") or resp.headers.get("Last-Modified")):
                             headers["etag"] = resp.headers.get("ETag")
                             headers["last_modified"] = resp.headers.get("Last-Modified")
             except Exception as e:
@@ -656,113 +657,43 @@ class ToolManager:
 
         return headers
 
-    async def _get_with_proxy_fallback(self, url: str, **kwargs):
-        """
-        默认直连；如配置了 TOOLS_PROXY，则优先代理，失败回退直连。
-        """
-        timeout = aiohttp.ClientTimeout(total=self.TOTAL_TIMEOUT, connect=self.CONNECT_TIMEOUT)
-        # 直连优先
-        if not self.proxy:
-            async with create_http_session(timeout=timeout) as session:
-                return await session.get(url, **kwargs)
-        # 有代理：先试代理，失败再直连
-        try:
-            async with create_http_session(timeout=timeout) as session:
-                return await session.get(url, proxy=self.proxy, **kwargs)
-        except Exception as e:
-            logger.info(f"[Tools] GET with proxy failed, retry direct. url={url}, err={e}")
-            async with create_http_session(timeout=timeout) as session:
-                return await session.get(url, **kwargs)
-
-    async def _should_download(self, tool_id: str, url: str) -> Tuple[bool, dict]:
-        """根据远端元数据与本地状态判断是否需要下载"""
-        headers = await self._get_remote_headers(url)
-        etag = headers.get("etag")
-        last_modified = headers.get("last_modified")
-
-        meta = self.tools_meta.get(tool_id, {})
-        tool_path = self._get_tool_path(tool_id)
-        tool_exists = tool_path is not None and tool_path.exists()
-
-        # 如果有 ETag，比较 ETag
-        if etag:
-            if meta.get("etag") == etag and tool_exists:
-                logger.info(f"[Tools] {tool_id} ETag unchanged: {etag}")
-                return False, meta
-            logger.info(f"[Tools] {tool_id} ETag changed: {meta.get('etag')} -> {etag}")
-            new_meta = {
-                "etag": etag,
-                "last_modified": last_modified,
-                "url": url
-            }
-            return True, new_meta
-
-        # 如果有 Last-Modified，比较时间
-        if last_modified:
-            if meta.get("last_modified") == last_modified and tool_exists:
-                logger.info(f"[Tools] {tool_id} Last-Modified unchanged: {last_modified}")
-                return False, meta
-            logger.info(f"[Tools] {tool_id} Last-Modified changed: {meta.get('last_modified')} -> {last_modified}")
-            new_meta = {
-                "etag": etag,
-                "last_modified": last_modified,
-                "url": url
-            }
-            return True, new_meta
-
-        # 如果远端没有元数据
-        if not etag and not last_modified:
-            if not meta or not tool_exists:
-                logger.info(f"[Tools] {tool_id} missing metadata or local file, forcing download")
-                return True, meta or {}
-            logger.info(f"[Tools] {tool_id} already installed but remote metadata unavailable, skip update")
-            return False, meta
-
-        return False, meta
-
-    async def check_and_update_tool(self, tool_id: str):
-        """检查并更新指定工具（简单策略：每次按最新地址下载替换）"""
-        async with self._update_lock:
-            if tool_id not in ("yt-dlp", "ffmpeg"):
-                logger.warning(f"[Tools] Unknown tool_id: {tool_id}")
-                return
-
-            # 标准化 tool_id 用于前端显示（yt-dlp -> ytdlp）
-            display_id = "ytdlp" if tool_id == "yt-dlp" else tool_id
-
-            # 避免并发重复下载
-            if self._updating_tools.get(display_id):
-                logger.info(f"[Tools] {tool_id} is already updating, skip")
-                return
-
-            # 获取下载 URL
-            url = self._get_download_url(tool_id)
-            if not url:
-                logger.warning(f"[Tools] No download URL for {tool_id} on {self.system}")
-                return
-
-            # 版本/变更检测：通过 ETag / Last-Modified
-            should_download, meta = await self._should_download(tool_id, url)
-            if not should_download:
-                logger.info(f"[Tools] {tool_id} is up to date (ETag/Last-Modified unchanged), skip download")
-                return
-
+    async def check_and_update_tool(self, tool_id: str) -> bool:
+        """首次安装、手动检查和定时检查共用文件标识与写入锁。"""
+        display_id = "ytdlp" if tool_id == "yt-dlp" else tool_id
+        async with self._update_locks[tool_id]:
             self._updating_tools[display_id] = True
             try:
-                if tool_id == "yt-dlp":
-                    await self.download_ytdlp()
-                elif tool_id == "ffmpeg":
-                    await self.download_ffmpeg()
+                url = self._get_download_url(tool_id)
+                if not url:
+                    raise RuntimeError(f"当前系统不支持安装 {tool_id}")
+                path = self._get_tool_path(tool_id)
+                complete = path and path.is_file() and path.stat().st_size
+                if complete and tool_id == "ffmpeg":
+                    probe = path.with_name("ffprobe" + path.suffix)
+                    complete = probe.is_file() and probe.stat().st_size
+                if complete:
+                    headers = await self._get_remote_headers(url)
+                    key = "etag" if headers.get("etag") else "last_modified"
+                    if not headers.get(key):
+                        raise RuntimeError("无法检查远端版本，已保留当前工具，请检查网络后重试")
+                    previous = self.tools_meta.get(tool_id, {})
+                    unchanged = tool_id != "yt-dlp" or not previous.get("version") or self.installed_ytdlp_version(path)
+                    if (unchanged and path.parent == BIN_DIR and previous.get("url") == url
+                            and previous.get(key) == headers[key]):
+                        return False
 
-                # 下载完成后，记录元数据（即使为空也要保存，表示已安装过）
-                # 这样下次检查时就不会重复下载
-                if not meta:
-                    # 如果没有 ETag/Last-Modified，使用时间戳作为标记
-                    meta = {"timestamp": str(__import__('datetime').datetime.now().isoformat())}
-
-                self.tools_meta[tool_id] = meta
+                if tool_id == "ffmpeg":
+                    metadata = await self.download_ffmpeg()
+                else:
+                    metadata = await self.download_ytdlp()
+                self.tools_meta[tool_id] = {"url": url, **(metadata or {})}
                 self._save_tools_meta()
-                logger.info(f"[Tools] {tool_id} download completed, metadata saved: {meta}")
+                return True
+            except Exception:
+                if self.progress_callback:
+                    from .websocket_manager import get_ws_manager
+                    await get_ws_manager().send_tool_error(display_id, "工具安装或更新失败，请重试")
+                raise
             finally:
                 self._updating_tools[display_id] = False
 
@@ -772,7 +703,7 @@ class ToolManager:
 
         # 1. 检查已下载的版本（最高优先级，支持自动更新）
         builtin_path = BIN_DIR / exe_name
-        if builtin_path.exists():
+        if builtin_path.is_file() and builtin_path.stat().st_size and builtin_path.with_name("ffprobe" + builtin_path.suffix).is_file():
             logger.info(f"Using downloaded FFmpeg: {builtin_path}")
             return builtin_path
 
@@ -790,7 +721,7 @@ class ToolManager:
 
         # 4. 最后才自动下载（开发模式）
         logger.info("No FFmpeg found, downloading...")
-        await self.download_ffmpeg()
+        await self.check_and_update_tool("ffmpeg")
 
         if builtin_path.exists():
             return builtin_path
@@ -803,7 +734,7 @@ class ToolManager:
 
         # 1. 检查已下载的版本（最高优先级 - 用户主动更新的）
         builtin_path = BIN_DIR / exe_name
-        if builtin_path.exists():
+        if builtin_path.is_file() and builtin_path.stat().st_size:
             logger.info(f"Using downloaded yt-dlp: {builtin_path}")
             # 确保可执行
             if self.system != "Windows":
@@ -827,7 +758,7 @@ class ToolManager:
 
         # 4. 最后才自动下载（开发模式）
         logger.info("No yt-dlp found, downloading...")
-        await self.download_ytdlp()
+        await self.check_and_update_tool("yt-dlp")
 
         if builtin_path.exists():
             # 确保可执行
@@ -854,6 +785,7 @@ class ToolManager:
 
                 total_size = int(response.headers.get('content-length', 0))
                 downloaded = 0
+                last_progress = -1
 
                 with open(target_path, 'wb') as f:
                     async for chunk in response.content.iter_chunked(self.CHUNK_SIZE):
@@ -861,14 +793,23 @@ class ToolManager:
                         downloaded += len(chunk)
 
                         if total_size > 0:
-                            progress = int((downloaded / total_size) * progress_max)
+                            progress = min(progress_max, int((downloaded / total_size) * progress_max))
                         else:
                             progress = min(progress_max, downloaded // (512 * 1024))
+                        if self.system == "Darwin" and tool_id == "ffmpeg" and progress_max == 20:
+                            progress += 60
+                        if progress == last_progress:
+                            continue
+                        last_progress = progress
                         await self._notify_progress(
                             tool_id,
                             progress,
-                            f"下载中... {downloaded // 1024 // 1024}MB / {max(1, total_size // 1024 // 1024)}MB"
+                            f"下载中... {downloaded / 1048576:.1f} MB" +
+                            (f" / {total_size / 1048576:.1f} MB" if total_size else "")
                         )
+
+                return {"etag": response.headers.get("ETag"),
+                        "last_modified": response.headers.get("Last-Modified")}
 
         candidates = [url]
         if self.system == 'Darwin':
@@ -881,17 +822,16 @@ class ToolManager:
             try:
                 if not self.proxy:
                     async with create_http_session(timeout=timeout) as session:
-                        await _stream_download(session, download_url)
+                        return await _stream_download(session, download_url)
                 else:
                     # Preserve proxy-to-direct fallback for each configured source.
                     try:
                         async with create_http_session(timeout=timeout) as session:
-                            await _stream_download(session, download_url, {"proxy": self.proxy})
+                            return await _stream_download(session, download_url, {"proxy": self.proxy})
                     except Exception as error:
-                        logger.info(f"[Tools] Download with proxy failed, retry direct. url={download_url}, err={error}")
+                        logger.info("[Tools] 代理下载失败，尝试直连: %s", type(error).__name__)
                         async with create_http_session(timeout=timeout) as session:
-                            await _stream_download(session, download_url)
-                return
+                            return await _stream_download(session, download_url)
             except Exception as error:
                 if index == len(candidates) - 1:
                     raise
@@ -928,7 +868,7 @@ class ToolManager:
         if not url:
             raise RuntimeError(f"No FFmpeg download URL for {self.system}")
 
-        download_ext = url.split('.')[-1]
+        download_ext = "xz" if self.system == "Linux" else "zip"
         download_path = TOOLS_DIR / f"ffmpeg_download.{download_ext}"
         temp_path = download_path.with_suffix(download_path.suffix + ".tmp")
 
@@ -945,12 +885,12 @@ class ToolManager:
                     await self._safe_remove_file(candidate, max_retries=3, retry_delay=0.5)
 
                 try:
-                    await self._download_with_progress(url, candidate, "ffmpeg", progress_max=40)
+                    metadata = await self._download_with_progress(url, candidate, "ffmpeg", progress_max=40)
                     logger.info(f"FFmpeg downloaded to {candidate}")
 
                     # 校验 ZIP 完整性，失败则重试一次
                     if download_path.suffix == ".zip":
-                        if not self._validate_zip_integrity(candidate):
+                        if not await asyncio.to_thread(self._validate_zip_integrity, candidate):
                             last_error = RuntimeError("FFmpeg archive CRC check failed, will retry")
                             logger.warning(last_error)
                             continue
@@ -976,18 +916,18 @@ class ToolManager:
 
                             try:
                                 await self._download_with_progress(ffprobe_url, ffprobe_temp_path, "ffmpeg", progress_max=20)
-                                await self._safe_replace_file(ffprobe_temp_path, ffprobe_download_path, max_retries=3, retry_delay=0.5)
+                                if not await self._safe_replace_file(ffprobe_temp_path, ffprobe_download_path, max_retries=3, retry_delay=0.5):
+                                    raise RuntimeError("无法保存 ffprobe 压缩包")
                                 await self._notify_progress("ffmpeg", 90, "ffprobe 下载完成，开始解压...")
                                 await self.extract_ffmpeg(ffprobe_download_path)
                                 # 清理 ffprobe 下载文件
                                 if ffprobe_download_path.exists():
                                     await self._safe_remove_file(ffprobe_download_path, max_retries=3, retry_delay=0.5)
                             except Exception as e:
-                                logger.warning(f"Failed to download ffprobe: {e}, continuing without it")
+                                raise RuntimeError("ffprobe 安装失败") from e
 
                     await self._notify_progress("ffmpeg", 100, "安装完成")
-                    last_error = None
-                    break
+                    return metadata
                 except Exception as e:
                     last_error = e
                     logger.error(f"Failed to download/extract FFmpeg (attempt {attempt + 1}): {e}")
@@ -1037,154 +977,84 @@ class ToolManager:
                         logger.warning(f"Failed to remove temporary file (will be cleaned up later): {temp_path}")
 
     async def extract_ffmpeg(self, archive_path: Path):
-        """解压 FFmpeg"""
-        try:
-            exe_ext = ".exe" if self.system == "Windows" else ""
-            target_ffmpeg = BIN_DIR / f"ffmpeg{exe_ext}"
-            target_ffprobe = BIN_DIR / f"ffprobe{exe_ext}"
+        """只暂存目标文件，校验整组后再替换，失败时回滚。"""
+        await asyncio.to_thread(self._install_ffmpeg_archive, archive_path)
 
-            # 备份旧文件（更新失败时可恢复）
-            backup_files = []
-            targets = [target_ffmpeg, target_ffprobe]
-            if self.system == 'Darwin' and archive_path.suffix == '.zip':
-                # macOS ships FFmpeg and FFprobe in separate archives. Only
-                # replace binaries present in this archive; keep the sibling.
-                with zipfile.ZipFile(archive_path, 'r') as archive:
-                    packaged_names = {
-                        Path(entry.filename).name.lower()
-                        for entry in archive.infolist() if not entry.is_dir()
-                    }
-                targets = [target for target in targets if target.name.lower() in packaged_names]
-            for target in targets:
-                if target.exists():
-                    # 检查文件是否被占用
-                    if self._is_file_in_use(target):
-                        raise RuntimeError(f"FFmpeg executable is in use, cannot update: {target}. Please close all applications using FFmpeg and try again.")
-
-                    backup_path = target.with_suffix(target.suffix + '.backup')
-                    shutil.copy2(target, backup_path)
-                    backup_files.append((target, backup_path))
-
-                    # 安全删除旧文件
-                    remove_success = await self._safe_remove_file(target, max_retries=3, retry_delay=0.5)
-                    if not remove_success:
-                        raise RuntimeError(f"Failed to remove old FFmpeg executable: {target} (file may be in use)")
-
-            if archive_path.suffix == '.zip':
-                zip_ref = None
-                try:
-                    zip_ref = zipfile.ZipFile(archive_path, 'r')
-                    # 解压全部到临时目录，再移动需要的文件
-                    extract_dir = TOOLS_DIR / "ffmpeg_extract_tmp"
-                    extract_dir.mkdir(parents=True, exist_ok=True)
-
-                    # 安全检查：防止路径遍历攻击
-                    for file in zip_ref.namelist():
-                        file_path = Path(file)
-                        if file_path.is_absolute() or '..' in file_path.parts:
-                            raise RuntimeError(f"不安全的文件路径: {file}")
-
-                    zip_ref.extractall(extract_dir)
-
-                    ffmpeg_found = False
-                    ffprobe_found = False
-
-                    for file in zip_ref.namelist():
-                        name = Path(file).name.lower()
-                        if name in (f"ffmpeg{exe_ext}", f"ffprobe{exe_ext}"):
-                            src = extract_dir / file
-                            if not src.is_file():
-                                continue
-                            dst = target_ffmpeg if name == f"ffmpeg{exe_ext}" else target_ffprobe
-                            dst.parent.mkdir(parents=True, exist_ok=True)
-                            shutil.move(str(src), str(dst))
-                            if self.system != "Windows":
-                                os.chmod(dst, 0o755)
-                            if dst == target_ffmpeg:
-                                ffmpeg_found = True
-                            else:
-                                ffprobe_found = True
-
-                    shutil.rmtree(extract_dir, ignore_errors=True)
-
-                    # Mac 分两次下载 ffmpeg 和 ffprobe，所以只要找到一个即可
-                    if self.system == "Darwin":
-                        if not ffmpeg_found and not ffprobe_found:
-                            raise RuntimeError("FFmpeg package missing ffmpeg/ffprobe executable")
-                    else:
-                        # Windows/Linux 要求同时找到 ffmpeg 和 ffprobe
-                        if not ffmpeg_found or not ffprobe_found:
-                            raise RuntimeError("FFmpeg package missing ffmpeg/ffprobe executable")
-                finally:
-                    # 确保 ZIP 文件被关闭
-                    if zip_ref is not None:
-                        try:
-                            zip_ref.close()
-                        except Exception as e:
-                            logger.warning(f"Failed to close ZIP file: {e}")
-                    # Windows 需要额外时间释放文件句柄
+    def _install_ffmpeg_archive(self, archive_path: Path):
+        suffix = ".exe" if self.system == "Windows" else ""
+        names = {"ffmpeg" + suffix, "ffprobe" + suffix}
+        with tempfile.TemporaryDirectory(dir=BIN_DIR) as staging:
+            folder = Path(staging)
+            is_zip = archive_path.suffix == ".zip"
+            with (zipfile.ZipFile(archive_path) if is_zip else tarfile.open(archive_path)) as archive:
+                for entry in (archive.infolist() if is_zip else archive):
+                    if (is_zip and entry.is_dir()) or (not is_zip and not entry.isfile()):
+                        continue
+                    name = Path(entry.filename if is_zip else entry.name).name.lower()
+                    if name not in names:
+                        continue
+                    destination = folder / name
+                    with (archive.open(entry) if is_zip else archive.extractfile(entry)) as source:
+                        with destination.open("xb") as output:
+                            shutil.copyfileobj(source, output)
+                    if not destination.stat().st_size:
+                        raise RuntimeError(f"{name} 文件为空")
                     if self.system == "Windows":
-                        import gc
-                        gc.collect()
-                        await asyncio.sleep(1.0)  # 给 Windows 足够时间释放文件句柄
+                        with destination.open("rb") as stream:
+                            if stream.read(2) != b"MZ":
+                                raise RuntimeError(f"{name} 不是 Windows 可执行文件")
+                    if self.system != "Windows":
+                        destination.chmod(0o755)
 
-            elif archive_path.suffix in ['.tar', '.xz', '.gz']:
-                mode = 'r:xz' if archive_path.suffix == '.xz' else 'r:gz'
-                with tarfile.open(archive_path, mode) as tar_ref:
-                    # 安全检查：防止路径遍历攻击
-                    for member in tar_ref.getmembers():
-                        if member.name.startswith('/') or '..' in member.name:
-                            raise RuntimeError(f"不安全的文件路径: {member.name}")
-
-                    ffmpeg_found = False
-                    ffprobe_found = False
-                    for member in tar_ref.getmembers():
-                        if member.isdir():
-                            continue
-                        name = member.name
-                        if name.endswith(f"ffmpeg{exe_ext}") or name.endswith(f"ffprobe{exe_ext}"):
-                            tar_ref.extract(member, TOOLS_DIR)
-                            extracted_path = TOOLS_DIR / name
-                            dst = target_ffmpeg if name.endswith(f"ffmpeg{exe_ext}") else target_ffprobe
-                            dst.parent.mkdir(parents=True, exist_ok=True)
-                            shutil.move(str(extracted_path), str(dst))
-                            if self.system != "Windows":
-                                os.chmod(dst, 0o755)
-                            if dst == target_ffmpeg:
-                                ffmpeg_found = True
-                            else:
-                                ffprobe_found = True
-
-                    # Mac 分两次下载 ffmpeg 和 ffprobe，所以只要找到一个即可
-                    if self.system == "Darwin":
-                        if not ffmpeg_found and not ffprobe_found:
-                            raise RuntimeError("FFmpeg package missing ffmpeg/ffprobe executable")
+            files = list(folder.iterdir())
+            if not files or (self.system != "Darwin" and len(files) != len(names)):
+                raise RuntimeError("FFmpeg package missing ffmpeg/ffprobe executable")
+            replaced = []
+            try:
+                for candidate in files:
+                    target = BIN_DIR / candidate.name
+                    backup = folder / (candidate.name + ".backup")
+                    if target.exists():
+                        if self._is_file_in_use(target):
+                            raise RuntimeError(f"{target.name} 正在使用，请稍后重试")
+                        shutil.copy2(target, backup)
+                    candidate.replace(target)
+                    replaced.append((target, backup))
+            except Exception:
+                for target, backup in reversed(replaced):
+                    if backup.exists():
+                        backup.replace(target)
                     else:
-                        # Windows/Linux 要求同时找到 ffmpeg 和 ffprobe
-                        if not ffmpeg_found or not ffprobe_found:
-                            raise RuntimeError("FFmpeg package missing ffmpeg/ffprobe executable")
+                        target.unlink(missing_ok=True)
+                raise
 
-            # 清理临时目录
-            for item in TOOLS_DIR.iterdir():
-                if item.is_dir() and item != BIN_DIR and item != MODELS_DIR:
-                    shutil.rmtree(item, ignore_errors=True)
+    @staticmethod
+    def _verify_ytdlp(candidate: Path) -> str:
+        # 第一次启动单文件程序时系统可能先扫描并解包，不能沿用状态轮询的短超时。
+        try:
+            result = subprocess.run(
+                [str(candidate), "--ignore-config", "--version"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                timeout=45, check=True,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            raise RuntimeError("yt-dlp 启动验证失败，已保留原版本") from error
+        version = result.stdout.decode("utf-8", errors="replace").strip()
+        if not version or len(version) > 80 or not version[:4].isdigit() or "\n" in version:
+            raise RuntimeError("yt-dlp 版本验证失败，已保留原版本")
+        return version
 
-            # 安全清理备份文件
-            for _, backup_path in backup_files:
-                if backup_path.exists():
-                    await self._safe_remove_file(backup_path, max_retries=2, retry_delay=0.3)
-
-        except Exception as e:
-            logger.error(f"Failed to extract FFmpeg: {e}")
-            # 恢复备份文件
-            for target, backup_path in backup_files:
-                if backup_path.exists():
-                    try:
-                        shutil.copy2(backup_path, target)
-                        logger.info(f"[Tools] Restored backup: {backup_path} -> {target}")
-                    except Exception as restore_err:
-                        logger.error(f"[Tools] Failed to restore backup: {restore_err}")
-            raise
+    def installed_ytdlp_version(self, path: Path) -> Optional[str]:
+        meta = self.tools_meta.get("yt-dlp", {})
+        if path.parent == BIN_DIR and meta.get("version"):
+            try:
+                stat = path.stat()
+                if stat.st_size == meta.get("size") and stat.st_mtime_ns == meta.get("mtime_ns"):
+                    return meta["version"]
+            except OSError:
+                pass
+        return None
 
     async def download_ytdlp(self):
         """下载 yt-dlp"""
@@ -1200,29 +1070,28 @@ class ToolManager:
             logger.info(f"[yt-dlp] Downloading from: {url}")
             logger.info(f"[yt-dlp] Target path: {target_path}")
 
-            # 先删除可能存在的旧文件（包括 Mac 的 yt-dlp_macos）
-            if self.system == "Darwin":
-                old_mac_file = BIN_DIR / "yt-dlp_macos"
-                if old_mac_file.exists():
-                    try:
-                        await self._safe_remove_file(old_mac_file, max_retries=3, retry_delay=0.5)
-                        logger.info(f"[yt-dlp] Removed old Mac file: {old_mac_file}")
-                    except Exception as e:
-                        logger.warning(f"[yt-dlp] Failed to remove old Mac file: {e}")
-
             # 下载中断时保留当前可用版本，整个文件就绪后再原子替换。
-            import tempfile
             with tempfile.TemporaryDirectory(dir=BIN_DIR) as staging:
                 candidate = Path(staging) / exe_name
-                await self._download_with_progress(url, candidate, "ytdlp", progress_max=99)
+                metadata = await self._download_with_progress(url, candidate, "ytdlp", progress_max=99)
                 if not candidate.is_file() or not candidate.stat().st_size:
                     raise RuntimeError("yt-dlp download failed: empty file")
+                with candidate.open("rb") as stream:
+                    prefix = stream.read(4)
+                if self.system == "Windows" and not prefix.startswith(b"MZ"):
+                    raise RuntimeError("下载内容不是 Windows 可执行文件，已保留原版本")
                 if self.system != "Windows":
                     candidate.chmod(0o755)
+                await self._notify_progress("ytdlp", 99, "正在验证 yt-dlp 版本...")
+                version = await asyncio.to_thread(self._verify_ytdlp, candidate)
+                stat = candidate.stat()
+                metadata = {**(metadata or {}), "version": version, "size": stat.st_size,
+                            "mtime_ns": stat.st_mtime_ns}
                 candidate.replace(target_path)
                 self.ytdlp_path = target_path
 
             await self._notify_progress("ytdlp", 100, "安装完成")
+            return metadata
 
         except Exception as e:
             logger.error(f"Failed to download yt-dlp: {e}")
@@ -1238,24 +1107,13 @@ class ToolManager:
 
     def _resolve_ffmpeg_path(self) -> Optional[Path]:
         """获取 FFmpeg 路径"""
-        # 如果已经设置，直接返回
-        if self.ffmpeg_path:
-            return self.ffmpeg_path
-
-        # 否则尝试查找（同步版本，用于快速检测）
         exe_name = "ffmpeg.exe" if self.system == "Windows" else "ffmpeg"
-
-        # 1. 检查打包的内置版本
-        bundled_path = BUNDLED_BIN_DIR / exe_name
-        if bundled_path.exists():
-            self.ffmpeg_path = bundled_path
-            return bundled_path
-
-        # 2. 检查已下载的版本
-        builtin_path = BIN_DIR / exe_name
-        if builtin_path.exists():
-            self.ffmpeg_path = builtin_path
-            return builtin_path
+        for folder in (BIN_DIR, BUNDLED_BIN_DIR):
+            path = folder / exe_name
+            if path.is_file():
+                self.ffmpeg_path = path
+                return path
+        self.ffmpeg_path = None
 
         # 3. 检查系统安装
         system_path = shutil.which("ffmpeg")
@@ -2167,6 +2025,10 @@ else:
             logger.warning(f"[Playwright] Progress callback error: {e}")
 
     async def install_playwright(self, progress_callback=None) -> dict:
+        async with self._playwright_install_lock:
+            return await self._install_playwright(progress_callback)
+
+    async def _install_playwright(self, progress_callback=None) -> dict:
         """
         安装 Playwright 和 Chromium 浏览器
 

@@ -1,4 +1,4 @@
-"""Launch and inspect a dedicated, persistent Chrome profile through CDP."""
+"""Launch a dedicated temporary or persistent Chrome profile through CDP."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import os
 import shutil
 import socket
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional
@@ -121,11 +122,13 @@ class ChromeCdpSession:
     def __init__(
         self,
         chrome_path: Path,
-        profile_dir: Path,
+        profile_dir: Optional[Path],
         process_factory: Callable[..., subprocess.Popen] = subprocess.Popen,
     ):
         self.chrome_path = Path(chrome_path)
-        self.profile_dir = Path(profile_dir)
+        self._temporary = (tempfile.TemporaryDirectory(prefix='vidflow-chrome-', ignore_cleanup_errors=True)
+                           if profile_dir is None else None)
+        self.profile_dir = Path(self._temporary.name if self._temporary else profile_dir)
         self.process_factory = process_factory
         self.process: Optional[subprocess.Popen] = None
         self.port: Optional[int] = None
@@ -192,6 +195,7 @@ class ChromeCdpSession:
             else:
                 raise ChromeCdpError('等待 Chrome 调试端口超时')
 
+        # 临时配置只有本次登录窗口，允许站点重定向或继续加载资源。
         target = self._wait_for_target(timeout)
         return {
             'current_url': str(target.get('url') or target_url),
@@ -208,7 +212,7 @@ class ChromeCdpSession:
             except (ChromeCdpError, OSError, ValueError) as error:
                 last_error = error
                 time.sleep(0.2)
-        raise ChromeCdpError(str(last_error or '等待新片场页面超时'))
+        raise ChromeCdpError(str(last_error or '等待浏览器页面超时'))
 
     def is_alive(self) -> bool:
         if self.port is None or (self.process and self.process.poll() is not None):
@@ -224,6 +228,11 @@ class ChromeCdpSession:
         if self.port is None:
             raise ChromeCdpError('Chrome CDP 端口尚未就绪')
         targets = _read_json(f'http://127.0.0.1:{self.port}/json/list')
+        if self._temporary:
+            for target in targets:
+                if target.get('type') == 'page' and target.get('webSocketDebuggerUrl'):
+                    return target
+            raise ChromeCdpError('等待 Chrome 登录窗口就绪')
         return select_page_target(targets, self.target_url)
 
     def snapshot(self) -> Dict[str, Any]:
@@ -288,6 +297,9 @@ class ChromeCdpSession:
                 self.process.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 self.process.terminate()
+                self.process.wait(timeout=5)
         self.process = None
         self.port = None
         self.browser_websocket_url = None
+        if self._temporary:
+            self._temporary.cleanup()

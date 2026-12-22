@@ -128,10 +128,12 @@ export function ToolsConfig({ active = true }: ToolsConfigProps) {
     }
   }, []);
 
-  // 获取工具状态
+  // 较早的轮询响应不能覆盖安装后的状态。
+  const toolsRequest = useRef(0);
   const fetchToolsStatus = useCallback(async (forceRefresh = false) => {
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 10000);
+    const requestId = ++toolsRequest.current;
+    const timeoutId = setTimeout(() => controller.abort(), 12000);
 
     try {
       const apiUrl = getApiBaseUrl();
@@ -143,10 +145,11 @@ export function ToolsConfig({ active = true }: ToolsConfigProps) {
       if (!response.ok) throw new Error('tools status unavailable');
       const data = await response.json();
       if (!Array.isArray(data)) throw new Error('invalid tools status');
+      if (requestId !== toolsRequest.current) return;
       setTools(data);
       setToolsError(false);
     } catch {
-      setToolsError(true);
+      if (requestId === toolsRequest.current) setToolsError(true);
     } finally {
       clearTimeout(timeoutId);
     }
@@ -262,11 +265,13 @@ export function ToolsConfig({ active = true }: ToolsConfigProps) {
       const data = await response.json();
       if (!response.ok || data?.success !== true) throw new Error(data?.detail || data?.message || '安装失败');
       if (data.status === 'started') return;
+      clearToolProgress(toolId);
       toast.success(data.message || `${toolName} 已就绪`);
       await fetchToolsStatus();
     } catch (error) {
       clearToolProgress(toolId);
-      toast.error(`${toolName} 安装失败`, {
+      void fetchToolsStatus();
+      toast.error(`${toolName} 操作失败`, {
         description: error instanceof Error ? error.message : '未知错误'
       });
     }

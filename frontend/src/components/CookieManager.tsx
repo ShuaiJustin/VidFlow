@@ -349,6 +349,8 @@ export const CookieManager: React.FC<CookieManagerProps> = ({ active = true, onC
       if (platform === 'xinpianchang') {
         setSelectedBrowser('chrome');
         showMessage('info', '正在启动新片场专用 Chrome，请稍候...\n该窗口使用持久登录状态且不使用 WebDriver。');
+      } else if (browserForLaunch === 'chrome') {
+        showMessage('info', '正在打开独立的 Chrome 登录窗口，请稍候。');
       } else {
         showMessage('info', `正在启动 ${browserName} 浏览器，首次使用可能需要下载 WebDriver，请稍候。`);
       }

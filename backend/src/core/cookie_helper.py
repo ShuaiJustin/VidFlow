@@ -1,9 +1,10 @@
 """
 Cookie 自动获取辅助模块
-使用 Selenium 打开受控浏览器，让用户手动登录后自动提取 Cookie
+使用本地 Chrome 或 Selenium 打开受控浏览器，供用户手动登录
 """
 import asyncio
 import logging
+from pathlib import Path
 from typing import Optional, Dict, List
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -81,7 +82,7 @@ class CookieBrowserManager:
             try:
                 self.cdp_session.close()
             except Exception as e:
-                logger.error(f"关闭新片场专用 Chrome 失败: {e}")
+                logger.error("关闭受控 Chrome 失败: %s", type(e).__name__)
             finally:
                 self.cdp_session = None
 
@@ -227,27 +228,6 @@ class CookieBrowserManager:
                 "should_reset": False,
             }
 
-        if not use_xinpianchang_cdp and not self.is_selenium_available():
-            import sys
-
-            detail = self._selenium_import_error
-            if getattr(sys, 'frozen', False):
-                msg = "受控浏览器功能不可用（内置 Selenium 加载失败）。\n\n解决方案：\n1. 更新/重新安装 VidFlow\n2. 或使用「从浏览器读取 Cookie（推荐）」"
-                if detail:
-                    msg = f"{msg}\n\n错误详情：{detail}"
-            else:
-                if detail:
-                    msg = f"Selenium 导入失败: {detail}\n\n请运行: pip install selenium webdriver-manager\n\n然后重启应用。"
-                else:
-                    msg = "Selenium 未安装。请运行: pip install selenium webdriver-manager\n\n然后重启应用。"
-
-            return {
-                "status": "error",
-                "error": msg,
-                "error_code": CookieErrorCode.SELENIUM_NOT_INSTALLED,
-                "should_reset": True
-            }
-
         if platform not in PLATFORM_URLS:
             return {
                 "status": "error",
@@ -298,8 +278,31 @@ class CookieBrowserManager:
         同步方法：启动浏览器（在线程池中执行）
         支持 Chrome, Edge, Firefox
         """
-        if platform == 'xinpianchang' and browser == 'chrome':
-            return self._start_xinpianchang_cdp_sync(target_url)
+        if browser == 'chrome':
+            chrome_path = find_chrome_executable()
+            if chrome_path or platform == 'xinpianchang':
+                return self._start_chrome_cdp_sync(platform, target_url, chrome_path)
+
+        if not self.is_selenium_available():
+            import sys
+
+            detail = self._selenium_import_error
+            if getattr(sys, 'frozen', False):
+                msg = "受控浏览器功能不可用（内置 Selenium 加载失败）。\n\n解决方案：\n1. 更新/重新安装 VidFlow\n2. 或使用「从浏览器读取 Cookie（推荐）」"
+                if detail:
+                    msg = f"{msg}\n\n错误详情：{detail}"
+            else:
+                if detail:
+                    msg = f"Selenium 导入失败: {detail}\n\n请运行: pip install selenium webdriver-manager\n\n然后重启应用。"
+                else:
+                    msg = "Selenium 未安装。请运行: pip install selenium webdriver-manager\n\n然后重启应用。"
+
+            return {
+                "status": "error",
+                "error": msg,
+                "error_code": CookieErrorCode.SELENIUM_NOT_INSTALLED,
+                "should_reset": True
+            }
 
         try:
             from selenium import webdriver
@@ -544,9 +547,10 @@ class CookieBrowserManager:
                 "should_reset": True
             }
 
-    def _start_xinpianchang_cdp_sync(self, target_url: Optional[str]) -> Dict:
-        url = self._resolve_target_url('xinpianchang', target_url)
-        chrome_path = find_chrome_executable()
+    def _start_chrome_cdp_sync(
+        self, platform: str, target_url: Optional[str], chrome_path: Optional[Path],
+    ) -> Dict:
+        url = self._resolve_target_url(platform, target_url)
         if not chrome_path:
             return {
                 "status": "error",
@@ -555,19 +559,19 @@ class CookieBrowserManager:
                 "should_reset": True,
             }
 
-        profile_dir = DATA_DIR / 'browser_profiles' / 'xinpianchang_chrome'
+        persistent = platform == 'xinpianchang'
+        profile_dir = DATA_DIR / 'browser_profiles' / 'xinpianchang_chrome' if persistent else None
         session = ChromeCdpSession(chrome_path, profile_dir)
         try:
+            started = time.monotonic()
             info = session.start(url)
             self.cdp_session = session
-            logger.info(
-                "已启动新片场专用 Chrome（无 WebDriver），配置目录: %s",
-                profile_dir,
-            )
+            logger.info("受控 Chrome 已就绪 (%s)，耗时 %.2f 秒", platform, time.monotonic() - started)
             return {
                 "status": "success",
-                "message": "专用 Chrome 已启动。请手动完成安全验证并等待视频开始播放，然后点击“完成登录”。",
-                "platform": "xinpianchang",
+                "message": ("专用 Chrome 已启动。请手动完成安全验证并等待视频开始播放，然后点击“完成登录”。"
+                            if persistent else "Chrome 已启动，请在浏览器窗口中登录。"),
+                "platform": platform,
                 "url": url,
                 "current_url": info.get('current_url') or url,
                 "navigation_ok": True,
@@ -577,7 +581,7 @@ class CookieBrowserManager:
             session.close()
             return {
                 "status": "error",
-                "error": f"启动新片场专用 Chrome 失败: {error}",
+                "error": f"启动受控 Chrome 失败: {error}",
                 "error_code": "CHROME_CDP_START_FAILED",
                 "should_reset": True,
             }

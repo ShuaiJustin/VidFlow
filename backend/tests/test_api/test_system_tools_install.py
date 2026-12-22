@@ -15,36 +15,55 @@ class TestToolsInstallAPI:
         mock_mgr = MagicMock()
         for name in (
             'download_ffmpeg', 'setup_ffmpeg', 'download_ytdlp', 'setup_ytdlp',
-            'install_faster_whisper', 'setup_all_tools',
+            'install_faster_whisper', 'setup_all_tools', 'check_and_update_tool',
         ):
             setattr(mock_mgr, name, AsyncMock(return_value=None))
-        with patch('src.core.tool_manager.get_tool_manager', return_value=mock_mgr),              patch('src.api.system._get_github_version', AsyncMock(return_value=None)):
-            yield
+        mock_mgr.setup_ffmpeg.return_value = "/fixture/ffmpeg"
+        mock_mgr.setup_ytdlp.return_value = "/fixture/yt-dlp"
+        mock_mgr.setup_all_tools.return_value = {"ffmpeg": {"success": True}}
+        mock_mgr.install_faster_whisper.return_value = True
+        mock_mgr.check_and_update_tool.return_value = False
+        with patch('src.core.tool_manager.get_tool_manager', return_value=mock_mgr):
+            yield mock_mgr
 
     @pytest.mark.asyncio
     async def test_install_ffmpeg_endpoint_exists(self, client: AsyncClient):
         """测试 FFmpeg 安装端点存在"""
         response = await client.post("/api/v1/system/tools/install/ffmpeg")
-        # 可能返回 500 (未 mock) 或 200，但端点应该存在
-        assert response.status_code in [200, 500]
+        assert response.status_code == 200
 
     @pytest.mark.asyncio
     async def test_install_ytdlp_endpoint_exists(self, client: AsyncClient):
         """测试 yt-dlp 安装端点存在"""
         response = await client.post("/api/v1/system/tools/install/ytdlp")
-        assert response.status_code in [200, 500]
+        assert response.status_code == 200
 
     @pytest.mark.asyncio
     async def test_install_whisper_endpoint_exists(self, client: AsyncClient):
         """测试 faster-whisper 安装端点存在"""
         response = await client.post("/api/v1/system/tools/install/whisper")
-        assert response.status_code in [200, 500]
+        assert response.status_code == 200
 
     @pytest.mark.asyncio
     async def test_install_all_endpoint_exists(self, client: AsyncClient):
         """测试一键安装端点存在"""
         response = await client.post("/api/v1/system/tools/install/all")
-        assert response.status_code in [200, 500]
+        assert response.status_code == 200
+
+
+    @pytest.mark.asyncio
+    async def test_partial_install_is_not_success(self, client, _no_real_install):
+        _no_real_install.setup_all_tools.return_value = {"ffmpeg": {"success": False}}
+        response = await client.post("/api/v1/system/tools/install/all")
+        assert response.json()["success"] is False
+
+    @pytest.mark.asyncio
+    async def test_whisper_failure_is_terminal(self, client, _no_real_install):
+        _no_real_install.install_faster_whisper.return_value = False
+        with patch("src.core.websocket_manager.get_ws_manager", return_value=AsyncMock()) as ws:
+            response = await client.post("/api/v1/system/tools/install/whisper")
+            assert response.status_code == 500
+            ws.return_value.send_tool_error.assert_awaited_once()
 
 
 class TestToolsInstallMocked:
@@ -62,6 +81,8 @@ class TestToolsInstallMocked:
         """测试 FFmpeg 安装成功"""
         # Mock 工具管理器
         mock_mgr = AsyncMock()
+        mock_mgr.check_and_update_tool.return_value = True
+        mock_mgr.installed_ytdlp_version = MagicMock(return_value=None)
         mock_mgr.setup_ffmpeg = AsyncMock(return_value="/usr/bin/ffmpeg")
         mock_mgr.set_progress_callback = MagicMock()
         mock_tool_manager.return_value = mock_mgr
@@ -73,11 +94,11 @@ class TestToolsInstallMocked:
 
         response = await client.post("/api/v1/system/tools/install/ffmpeg")
 
-        if response.status_code == 200:
-            data = response.json()
-            assert data["success"] is True
-            assert "message" in data
-            assert "FFmpeg" in data["message"]
+        assert response.status_code == 200
+        data = response.json()
+        assert data["success"] is True
+        assert "message" in data
+        assert "FFmpeg" in data["message"]
 
     @pytest.mark.asyncio
     @patch('src.core.tool_manager.get_tool_manager')
@@ -90,6 +111,8 @@ class TestToolsInstallMocked:
     ):
         """测试 yt-dlp 安装成功"""
         mock_mgr = AsyncMock()
+        mock_mgr.check_and_update_tool.return_value = True
+        mock_mgr.installed_ytdlp_version = MagicMock(return_value=None)
         mock_mgr.setup_ytdlp = AsyncMock(return_value="/usr/bin/yt-dlp")
         mock_mgr.set_progress_callback = MagicMock()
         mock_tool_manager.return_value = mock_mgr
@@ -100,9 +123,9 @@ class TestToolsInstallMocked:
 
         response = await client.post("/api/v1/system/tools/install/ytdlp")
 
-        if response.status_code == 200:
-            data = response.json()
-            assert data["success"] is True
+        assert response.status_code == 200
+        data = response.json()
+        assert data["success"] is True
 
     @pytest.mark.asyncio
     @patch('src.core.tool_manager.get_tool_manager')
@@ -115,6 +138,8 @@ class TestToolsInstallMocked:
     ):
         """测试 FFmpeg 安装失败"""
         mock_mgr = AsyncMock()
+        mock_mgr.check_and_update_tool.return_value = True
+        mock_mgr.installed_ytdlp_version = MagicMock(return_value=None)
         mock_mgr.setup_ffmpeg = AsyncMock(side_effect=RuntimeError("下载失败"))
         mock_mgr.set_progress_callback = MagicMock()
         mock_tool_manager.return_value = mock_mgr
@@ -143,6 +168,8 @@ class TestToolsInstallProgress:
     ):
         """测试进度回调被设置"""
         mock_mgr = AsyncMock()
+        mock_mgr.check_and_update_tool.return_value = True
+        mock_mgr.installed_ytdlp_version = MagicMock(return_value=None)
         mock_mgr.setup_ffmpeg = AsyncMock(return_value="/usr/bin/ffmpeg")
         mock_mgr.set_progress_callback = MagicMock()
         mock_tool_manager.return_value = mock_mgr
