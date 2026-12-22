@@ -29,13 +29,13 @@
 
 ## 下载与安装
 
-[GitHub Releases](https://github.com/ShuaiJustin/VidFlow/releases/latest) 提供最新正式版。下表为 [v1.0.9](https://github.com/ShuaiJustin/VidFlow/releases/tag/v1.0.9) 的安装包直链。
+[GitHub Releases](https://github.com/ShuaiJustin/VidFlow/releases/latest) 提供最新正式版。下表为 [v1.0.10](https://github.com/ShuaiJustin/VidFlow/releases/tag/v1.0.10) 的安装包直链。
 
 | 操作系统 | 处理器 | 安装包 |
 | --- | --- | --- |
-| Windows | Intel / AMD x64 | [下载 EXE](https://github.com/ShuaiJustin/VidFlow/releases/download/v1.0.9/VidFlow-Setup-1.0.9-x64.exe) |
-| macOS | Apple Silicon（M 系列） | [下载 ARM64 DMG](https://github.com/ShuaiJustin/VidFlow/releases/download/v1.0.9/VidFlow-1.0.9-macOS-arm64.dmg) |
-| macOS | Intel | [下载 x64 DMG](https://github.com/ShuaiJustin/VidFlow/releases/download/v1.0.9/VidFlow-1.0.9-macOS-x64.dmg) |
+| Windows | Intel / AMD x64 | [下载 EXE](https://github.com/ShuaiJustin/VidFlow/releases/download/v1.0.10/VidFlow-Setup-1.0.10-x64.exe) |
+| macOS | Apple Silicon（M 系列） | [下载 ARM64 DMG](https://github.com/ShuaiJustin/VidFlow/releases/download/v1.0.10/VidFlow-1.0.10-macOS-arm64.dmg) |
+| macOS | Intel | [下载 x64 DMG](https://github.com/ShuaiJustin/VidFlow/releases/download/v1.0.10/VidFlow-1.0.10-macOS-x64.dmg) |
 
 **Windows** 用户运行安装程序并按提示完成安装。**macOS** 用户打开 DMG，将 VidFlow 拖入“应用程序”。如不确定 Mac 的处理器型号，可在苹果菜单中查看“关于本机”。
 
